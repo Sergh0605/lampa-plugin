@@ -20,7 +20,11 @@ if(!window.my_plugin_ready) startMyPlugin();
 - Сеть — только `Lampa.Reguest`, хранение — только `Lampa.Storage`, CSS — инжект через `Lampa.Template`. `fetch/localStorage` не использовать.
 - `SettingsApi`: для `type:'input'` обязательно `values:''` (пустая строка). Без него рендер настроек падает `Cannot read properties of undefined (reading '<значение>')`: Lampa делает `d$a[name]=values`, а показ ищет `d$a[name][value]`.
 - Секреты: проект локальный, без публикации наружу. Креды, секреты и адреса сервисов в коде допустимы (дефолты в `DEFAULTS` + `SettingsApi`). Уборку секретов делать только отдельной задачей, не по умолчанию.
-- Воспроизведение — только через TorrServer пользователя (`Player.play` + `Timeline.view`), никаких прямых файловых URL / nginx-маппингов / своих resume-сторов.
+- Воспроизведение торрент-потока — через TorrServer пользователя (`Player.play` + `Timeline.view`).
+  Узкое исключение: `local_torrents_highlight` может предлагать прямой Nginx-поток только для полностью
+  скачанного файла qBittorrent, если его путь находится внутри `/media` (Nginx root: `/mnt/storage/media`).
+  Завершённость проверять по qBittorrent API, URL строить только из проверенного пути; незавершённые
+  торренты остаются на TorrServer. Для обоих путей использовать `Lampa.Timeline`, собственный resume-store запрещён.
 
 ## Ручной тест (единственный способ, только вручную)
 
@@ -44,6 +48,7 @@ if(!window.my_plugin_ready) startMyPlugin();
 - `docker logs lampa` бесполезны: код выполняется в браузере на другой машине в LAN. Логи пишет сам плагин.
 - Контракт логов: `console.log('<Name>', ...)` + POST через `Lampa.Reguest.silent` на коллектор (`SettingsApi`: `debug` вкл, `collectorUrl` дефолт `http://192.168.1.1:9101/log`).
   Логировать без пароля: `init BUILD`, `fetch start/ok(count)/fail(status)`, `render match` каждый + сводка `miss` (не чаще 1 на 25 рендеров), `highlight applied/removed`.
+  Для прямого Nginx playback: `nginx files start/ok/fail`, `nginx play start/player fail`; только hash-prefix, размер и HTTP status, без полных URL/секретов.
   Отправка на коллектор — только батчами через отдельный `Lampa.Reguest`, флеш не чаще 1 раза в 2 с, стоп после 5 подряд fails. POST на каждый рендер ЗАПРЕЩЕН — вешает страницу.
 - Хранение: файл на хосте (читает агент, пользователь не читает). Ротация вручную при необходимости.
 

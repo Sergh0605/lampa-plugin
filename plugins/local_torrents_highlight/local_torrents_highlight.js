@@ -7,7 +7,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-11-26T18-48';
+        var __BUILD__ = '2026-11-29T23-34';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -37,7 +37,7 @@
             stopped: { cls: 'torrent-stopped-undone', icon: '⏸', label: 'Остановлен · не докачан' }
         };
 
-        // comment(url) -> {hash, state, progress, name, dlspeed, upspeed, eta}
+        // comment(url) -> qB status + save/content paths for guarded Nginx playback.
         var torrentMap = {};
         var lastStateByHash = {};
         var urlsLoaded = false;
@@ -245,7 +245,10 @@
                                 map[t.comment] = {
                                     hash: t.hash, state: t.state, progress: t.progress,
                                     name: t.name, dlspeed: t.dlspeed, upspeed: t.upspeed, eta: t.eta,
-                                    size: t.size, comment: t.comment || '', magnet_uri: t.magnet_uri || ''
+                                    size: t.size, amount_left: t.amount_left,
+                                    category: t.category || '',
+                                    save_path: t.save_path || '', content_path: t.content_path || '',
+                                    comment: t.comment || '', magnet_uri: t.magnet_uri || ''
                                 };
                             }
                         });
@@ -471,6 +474,159 @@
             );
         }
 
+        function apiGetJson(path, onDone, onFail) {
+            var net = new Lampa.Reguest();
+            net.silent(
+                buildApiUrl(path),
+                function(data) {
+                    if (onDone) onDone(data);
+                },
+                function(jqXHR) {
+                    var code = 'unknown';
+                    try { code = net.errorCode(jqXHR); } catch (e) {}
+                    if (onFail) onFail(code);
+                },
+                null,
+                { timeout: 10000, dataType: 'json', headers: buildAuthHeaders() }
+            );
+        }
+
+        function mediaPath(path) {
+            path = String(path || '').replace(/\\/g, '/');
+            if (path.indexOf('/media/') !== 0) return '';
+
+            var parts = path.split('/');
+            var clean = [];
+            for (var i = 0; i < parts.length; i++) {
+                if (!parts[i] || parts[i] === '.') continue;
+                if (parts[i] === '..') return '';
+                clean.push(parts[i]);
+            }
+            if (clean[0] !== 'media' || clean.length < 2) return '';
+            return '/' + clean.join('/');
+        }
+
+        function nginxRelativeFilePath(rec, file) {
+            if (!rec || !file || !rec.save_path || !rec.content_path || !file.name) return '';
+
+            var savePath = mediaPath(rec.save_path);
+            var contentPath = mediaPath(rec.content_path);
+            var fileName = String(file.name).replace(/\\/g, '/');
+            if (!savePath || !contentPath || fileName.charAt(0) === '/') return '';
+
+            var fileParts = fileName.split('/');
+            for (var i = 0; i < fileParts.length; i++) {
+                if (!fileParts[i] || fileParts[i] === '.' || fileParts[i] === '..') return '';
+            }
+
+            var fullPath = mediaPath(savePath + '/' + fileName);
+            if (!fullPath) return '';
+            if (fullPath !== contentPath && fullPath.indexOf(contentPath + '/') !== 0) return '';
+
+            return '/' + fullPath.slice('/media/'.length).split('/').map(function(part) {
+                return encodeURIComponent(part);
+            }).join('/');
+        }
+
+        function canPlayViaNginx(rec) {
+            var complete = rec && (
+                Number(rec.progress) >= 1
+                || (rec.amount_left !== undefined && Number(rec.amount_left) === 0)
+            );
+            var supportedCategory = !rec || !rec.category || CATS.indexOf(rec.category) !== -1;
+            return !!(complete && supportedCategory && mediaPath(rec.save_path) && mediaPath(rec.content_path));
+        }
+
+        function nginxBaseUrl() {
+            var host = Lampa.Storage.field('local_torrents_highlight_host') || DEFAULTS.host;
+            var port = Lampa.Storage.field('local_torrents_highlight_port') || DEFAULTS.port;
+            return 'http://' + host + ':' + port;
+        }
+
+        function isCompleteFile(file) {
+            return !!(file && (file.is_seed === true || Number(file.progress) >= 0.999999));
+        }
+
+        function playNginxFile(rec, file, relativePath) {
+            var url = nginxBaseUrl() + relativePath;
+            var title = fileBase(file.name) || rec.name || 'Видео';
+            var timeline = null;
+            try {
+                var fileHash = Lampa.Utils.hash(rec.save_path + '/' + file.name);
+                timeline = Lampa.Timeline.view(fileHash);
+            } catch (e) {}
+
+            log('info', 'nginx play start', 'hash=' + String(rec.hash || '').slice(0, 12)
+                + ' size=' + formatSize(file.size));
+            try {
+                Lampa.Player.play({ url: url, title: title, timeline: timeline });
+            } catch (e) {
+                log('error', 'nginx player fail', String(e && e.message || e).slice(0, 200));
+                try { Lampa.Noty.show('Не удалось запустить прямое воспроизведение', { style: 'error' }); } catch (e2) {}
+            }
+        }
+
+        function playNginxRec(rec, item, back) {
+            if (!canPlayViaNginx(rec)) {
+                log('error', 'nginx unavailable', 'hash=' + String(rec && rec.hash || '').slice(0, 12));
+                try { Lampa.Noty.show('Прямой просмотр доступен только для скачанного файла в папке media', { style: 'error' }); } catch (e) {}
+                return;
+            }
+
+            var hash = String(rec.hash || '');
+            log('info', 'nginx files start', 'hash=' + hash.slice(0, 12));
+            apiGetJson('/torrents/files?hash=' + encodeURIComponent(hash), function(files) {
+                files = Array.isArray(files) ? files : [];
+                var videos = files.map(function(file) {
+                    return { file: file, path: nginxRelativeFilePath(rec, file) };
+                }).filter(function(entry) {
+                    return entry.path && isCompleteFile(entry.file)
+                        && VIDEO_EXTS.indexOf(fileExt(entry.file.name)) !== -1;
+                });
+
+                log('info', 'nginx files ok', 'hash=' + hash.slice(0, 12) + ' complete_videos=' + videos.length);
+                if (!videos.length) {
+                    log('error', 'nginx no complete video', 'hash=' + hash.slice(0, 12) + ' files=' + files.length);
+                    try { Lampa.Noty.show('Нет полностью скачанных видеофайлов для Nginx', { style: 'error' }); } catch (e) {}
+                    return;
+                }
+
+                videos.sort(function(a, b) { return Number(b.file.size) - Number(a.file.size); });
+                if (videos.length === 1) {
+                    playNginxFile(rec, videos[0].file, videos[0].path);
+                    return;
+                }
+
+                var items = videos.map(function(entry) {
+                    return {
+                        title: fileBase(entry.file.name) + ' · ' + formatSize(entry.file.size),
+                        file: entry.file,
+                        path: entry.path
+                    };
+                });
+                try {
+                    Lampa.Select.show({
+                        title: String(rec.name || 'Выберите видео').slice(0, 60) + ' · Nginx',
+                        items: items,
+                        selected: 0,
+                        onBack: function() { qbRefocus(back, item); },
+                        onSelect: function(selected) {
+                            qbRefocus(back, item);
+                            if (selected && selected.file && selected.path) {
+                                playNginxFile(rec, selected.file, selected.path);
+                            }
+                        }
+                    });
+                } catch (e) {
+                    log('error', 'nginx select fail', String(e && e.message || e).slice(0, 200));
+                    playNginxFile(rec, videos[0].file, videos[0].path);
+                }
+            }, function(code) {
+                log('error', 'nginx files fail', 'hash=' + hash.slice(0, 12) + ' status=' + code);
+                try { Lampa.Noty.show('Не удалось получить список файлов (' + code + ')', { style: 'error' }); } catch (e) {}
+            });
+        }
+
         function lastCategory() {
             var c = '';
             try { c = Lampa.Storage.get('local_torrents_highlight_lastcat', ''); } catch (e) {}
@@ -601,11 +757,15 @@
             // Существующий торрент
             var kind = stateKind(rec.state, rec.progress);
             var toggleTitle = (kind === 'dl' || kind === 'up') ? '⏸ Остановить' : '▶ Продолжить';
-            var menu = [
+            var menu = [];
+            if (canPlayViaNginx(rec)) {
+                menu.push({ title: '▶ Смотреть напрямую (Nginx)', act: 'play_nginx' });
+            }
+            menu.push(
                 { title: toggleTitle, act: 'toggle' },
                 { title: '↻ Обновить статус', act: 'refresh' },
                 { title: '🗑 Удалить с файлами', act: 'delete' }
-            ];
+            );
             try {
                 Lampa.Select.show({
                     title: String(rec.name || name).slice(0, 60) + ' — ' + statusLine(rec),
@@ -653,6 +813,9 @@
                             refreshData();
                             try { Lampa.Noty.show('Статус обновлён'); } catch (e) {}
                             logSelDone();
+                        } else if (sel.act === 'play_nginx') {
+                            logSelDone();
+                            playNginxRec(torrentMap[guid] || rec, item, back);
                         } else if (sel.act === 'delete') {
                             // B уже скрыт авто-hide Lampa — сразу Modal.
                             logSelDone();
