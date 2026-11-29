@@ -40,7 +40,11 @@ if(!window.my_plugin_ready) startMyPlugin();
 - URL плагина стабильный, в Lampa → Расширения прописывается один раз (список расширений хранится в браузере под origin `http://192.168.1.1:9100`,
   рестарт контейнеров его не стирает). Query `?run=` в URL не добавлять, для корреляции использовать маркер `__BUILD__` в логах.
 - В `lampa-test/` — один файл на время теста, после цикла стереть. Тест только на реальном qBittorrent.
-- ЗАПРЕЩЕНО создавать/изменять/удалять любые другие файлы в `/mnt/storage/media/` (`movies/`, `tvshows/`, `*.js` в корне).
+- Production release: после merge/push фичи в `main` и подтверждённого ручного теста на ТВ разрешено
+  обновлять ровно `/mnt/storage/media/local_torrents_highlight.js` из `plugins/local_torrents_highlight/local_torrents_highlight.js`.
+  После копирования проверить production URL `http://192.168.1.1:8192/local_torrents_highlight.js` → HTTP 200
+  и соответствующий `__BUILD__`; затем удалить тестовую копию из `lampa-test/`.
+- ЗАПРЕЩЕНО создавать/изменять/удалять любые другие файлы в `/mnt/storage/media/` (`movies/`, `tvshows/`, другие `*.js` в корне).
   ЗАПРЕЩЕНО править `~/docker/docker-compose.yml` и `~/docker/media-server/nginx.conf`.
 
 ## Логи
