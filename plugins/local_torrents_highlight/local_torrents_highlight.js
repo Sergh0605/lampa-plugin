@@ -7,7 +7,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-07T16-32';
+        var __BUILD__ = '2026-12-07T21-29';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -1640,36 +1640,123 @@
             });
         }
 
-        function localCardContextFromFull(event) {
-            var props = event && event.props;
-            var card = null;
-            var typeHint = '';
-            if (props && typeof props.get === 'function') {
-                try { card = props.get('movie'); } catch (e) {}
-                if (!card) {
-                    try { card = props.get('card'); } catch (e) {}
-                }
-                try { typeHint = props.get('media'); } catch (e) {}
-                if (!typeHint) {
-                    try { typeHint = props.get('type'); } catch (e) {}
-                }
-            }
-            if (!card && event && event.link) {
-                try {
-                    card = event.link.card || (event.link.props && event.link.props.get
-                        ? event.link.props.get('movie') : null);
-                } catch (e) {}
-            }
+        function localCardContextFromFull(event, diagnostics) {
             var active = null;
             try {
                 if (Lampa.Activity && typeof Lampa.Activity.active === 'function') active = Lampa.Activity.active();
             } catch (e) {}
-            if (!card && active && active.component === 'full') {
-                card = active.movie || active.card || null;
+
+            var candidates = [];
+            var containers = [];
+            var diagKeys = ['source', 'id', 'type', 'media', 'mediaType', 'media_type', 'movie', 'card', 'object', 'props', 'params', 'data', 'activity', 'component', 'method'];
+            var holderKeys = ['object', 'activity', 'props', 'params', 'data'];
+            var visited = [];
+            var holderCount = 0;
+            var maxHolders = 24;
+            var maxHolderDepth = 5;
+
+            function ownValue(object, key) {
+                if (!object || typeof object !== 'object') return undefined;
+                try {
+                    if (Object.prototype.hasOwnProperty.call(object, key)) return object[key];
+                } catch (e) {}
+                return undefined;
             }
-            typeHint = String(typeHint || '').toLowerCase();
-            if (typeHint !== 'movie' && typeHint !== 'tv') typeHint = '';
-            return cardTagContext(card, typeHint) || cardTagContextFromRoute(typeHint);
+
+            function getValue(object, key) {
+                var value = ownValue(object, key);
+                if (value !== undefined) return value;
+                try {
+                    if (object && typeof object.get === 'function') return object.get(key);
+                } catch (e) {}
+                return undefined;
+            }
+
+            function candidateTypeHint(object) {
+                var keys = ['media', 'mediaType', 'media_type', 'type', 'method'];
+                for (var i = 0; i < keys.length; i++) {
+                    var value = getValue(object, keys[i]);
+                    if (value === undefined || value === null) continue;
+                    value = String(value).replace(/^\s+|\s+$/g, '').toLowerCase();
+                    if (value === 'movie' || value === 'tv') return value;
+                }
+                return '';
+            }
+
+            function rememberContainer(name, object) {
+                if (!object || typeof object !== 'object') return;
+                containers.push({ name: name, object: object });
+            }
+
+            function addCard(value, hint) {
+                if (value && typeof value === 'object') candidates.push({ card: value, hint: hint || '' });
+            }
+
+            function walkHolder(name, holder, depth) {
+                if (!holder || typeof holder !== 'object' || depth > maxHolderDepth
+                    || holderCount >= maxHolders || visited.indexOf(holder) !== -1) return;
+                visited.push(holder);
+                holderCount++;
+                rememberContainer(name, holder);
+                // A holder can itself be the exact catalog card.
+                var holderType = candidateTypeHint(holder);
+                addCard(holder, holderType);
+
+                ['movie', 'card'].forEach(function(key) {
+                    addCard(getValue(holder, key), holderType);
+                });
+
+                holderKeys.forEach(function(key) {
+                    if (holderCount >= maxHolders) return;
+                    var nested = getValue(holder, key);
+                    if (nested && typeof nested === 'object') {
+                        walkHolder(name + '.' + key, nested, depth + 1);
+                    }
+                });
+            }
+
+            // Traverse only known wrapper fields, with both a depth and node cap.
+            // `getValue` supports Lampa getter containers and ordinary own properties.
+            walkHolder('event', event, 0);
+            walkHolder('event.link', getValue(event, 'link'), 0);
+            // Only inspect active activity state when this is the Full activity;
+            // event.link remains supported independently for WebOS options events.
+            if (active && active.component === 'full') {
+                walkHolder('active', active, 0);
+            }
+
+            var eventProps = getValue(event, 'props');
+            var eventType = candidateTypeHint(eventProps);
+            if (eventProps && typeof eventProps === 'object') {
+                rememberContainer('event.props', eventProps);
+            }
+
+            var routeType = queryParam('media');
+            for (var i = 0; i < candidates.length; i++) {
+                var context = cardTagContext(candidates[i].card, candidates[i].hint);
+                if (context) return context;
+                context = cardTagContext(candidates[i].card, routeType);
+                if (context) return context;
+            }
+            if (diagnostics) {
+                diagnostics.active = active && active.component === 'full' ? 'full' : (active ? 'other' : 'none');
+                diagnostics.media = routeType ? 'present' : 'none';
+                diagnostics.shapes = containers.map(function(entry) {
+                    var keys = [];
+                    try {
+                        Object.keys(entry.object).forEach(function(key) {
+                            if (diagKeys.indexOf(key) !== -1 && keys.length < 12) keys.push(key);
+                        });
+                    } catch (e) {}
+                    return entry.name + '=' + keys.join(',');
+                }).slice(0, 10).join(';');
+                var propsGetter = false;
+                try { propsGetter = !!(eventProps && typeof eventProps.get === 'function'); } catch (e) {}
+                diagnostics.props = eventProps && (propsGetter || typeof eventProps === 'object') ? 1 : 0;
+                diagnostics.movie = !!getValue(eventProps, 'movie');
+                diagnostics.card = !!getValue(eventProps, 'card');
+            }
+            return cardTagContextFromRoute(eventType);
         }
 
         function matchingCardTorrents(context) {
@@ -2122,21 +2209,14 @@
 
         function onFullOptions(event) {
             if (!event || event.type !== 'options') return;
-            var context = localCardContextFromFull(event);
+            var contextDiagnostics = {};
+            var context = localCardContextFromFull(event, contextDiagnostics);
             if (!context) {
-                var active = null;
-                try {
-                    if (Lampa.Activity && typeof Lampa.Activity.active === 'function') active = Lampa.Activity.active();
-                } catch (e) {}
-                var props = event.props;
-                var hasMovie = false;
-                var hasCard = false;
-                try { hasMovie = !!(props && props.get && props.get('movie')); } catch (e) {}
-                try { hasCard = !!(props && props.get && props.get('card')); } catch (e) {}
-                log('info', 'catalog lookup context miss', 'props=' + (props && typeof props.get === 'function' ? 1 : 0)
-                    + ' movie=' + (hasMovie ? 1 : 0) + ' card=' + (hasCard ? 1 : 0)
-                    + ' active=' + String(active && active.component || 'none')
-                    + ' media=' + String(queryParam('media') || 'none'));
+                log('info', 'catalog lookup context miss', 'props=' + (contextDiagnostics.props || 0)
+                    + ' movie=' + (contextDiagnostics.movie ? 1 : 0) + ' card=' + (contextDiagnostics.card ? 1 : 0)
+                    + ' active=' + (contextDiagnostics.active || 'none')
+                    + ' media=' + (contextDiagnostics.media || 'none')
+                    + ' shapes=' + (contextDiagnostics.shapes || 'none'));
                 return;
             }
             if (!Array.isArray(event.options)) {
