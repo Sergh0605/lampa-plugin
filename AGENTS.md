@@ -10,14 +10,17 @@
 
 ## Plugin contract (не нарушать)
 
-- Работать только через `window.Lampa`: `Listener, Storage, Reguest (через new), Lang, Template, Activity, Component, SettingsApi, Manifest, Player/PlayerVideo, Select/Modal/Noty`.
+- Работать только через `window.Lampa`: `Listener, Storage, Reguest (через new), Lang, Template, Activity, Component, SettingsApi, Manifest, Api, ContentRows, Player/PlayerVideo, Select/Modal/Noty`.
 - Guard обязателен:
 ```js
 function startMyPlugin(){ window.my_plugin_ready = true; /* ... */ function init(){ /* Template/Lang/Component/Settings/Menu */ } if (window.appready) init(); else Lampa.Listener.follow('app', function(e){ if(e.type=='ready') init(); }); }
 if(!window.my_plugin_ready) startMyPlugin();
 ```
 - Не вызывать `Activity.push()`, не читать `.menu__list`, не трогать Settings вне `init()`.
-- Сеть — только `Lampa.Reguest`, хранение — только `Lampa.Storage`, CSS — инжект через `Lampa.Template`. `fetch/localStorage` не использовать.
+- `ContentRows` использовать только для регистрации нативных карточных рядов; получать метаданные карточек
+  через `Lampa.Api` по точным `source/type/id`. Не подменять навигацию собственной Activity или DOM-карточками.
+- Сетевые запросы плагина — только `Lampa.Reguest`; `Lampa.Api` разрешён для штатного разрешения метаданных
+  каталога. Хранение — только `Lampa.Storage`, CSS — инжект через `Lampa.Template`. `fetch/localStorage` не использовать.
 - `SettingsApi`: для `type:'input'` обязательно `values:''` (пустая строка). Без него рендер настроек падает `Cannot read properties of undefined (reading '<значение>')`: Lampa делает `d$a[name]=values`, а показ ищет `d$a[name][value]`.
 - Секреты: проект локальный, без публикации наружу. Креды, секреты и адреса сервисов в коде допустимы (дефолты в `DEFAULTS` + `SettingsApi`). Уборку секретов делать только отдельной задачей, не по умолчанию.
 - Воспроизведение торрент-потока — через TorrServer пользователя (`Player.play` + `Timeline.view`).
