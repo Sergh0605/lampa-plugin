@@ -7,7 +7,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-07T21-29';
+        var __BUILD__ = '2026-12-14T12-00';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -644,6 +644,963 @@
             };
         }
 
+        // ---------- ЛОКАЛЬНЫЕ ИМЕНА ДОРОЖЕК (без внешних ресурсов) ----------
+        // Источник имён — сам файл через platform-демuxер: video.audioTracks /
+        // video.textTracks + webOS-события webos_tracks/webos_subs. Никаких
+        // внешних ffprobe-серверов. Объекты дорожек не подменяем (выбор
+        // работает штатно), только заполняем пустые/номерные label:
+        // сначала нативным label/language, затем фолбэком ЯЗЫК/N.
+        var localTrackSession = null; // {url, route, hash, armedAt, fieldsLogged}
+        var localTrackNamesInstalled = false;
+        var localTrackPanelSpyInstalled = false;
+        var localTrackSelfPanelCall = false;
+        var webosAudioCache = null;
+        var webosSubsCache = null;
+
+        // Сброс протухшей сессии при чужом запуске (наш arm всегда свежак перед play).
+        function localTrackSessionResetSubmit() {
+            try {
+                webosAudioCache = null;
+                webosSubsCache = null;
+                if (localTrackSession && Date.now() - localTrackSession.armedAt > 60000) localTrackSession = null;
+            } catch (e) {}
+        }
+
+        function trackNamesEnabled() {
+            return Lampa.Storage.field('local_torrents_highlight_tracknames') !== false;
+        }
+
+        function armLocalTrackSession(url, route, hash, fileId) {
+            installLocalTrackNames();
+            webosAudioCache = null;
+            webosSubsCache = null;
+            localTrackSession = {
+                url: String(url || ''),
+                route: route,
+                hash: String(hash || '').slice(0, 12),
+                fileId: fileId === undefined || fileId === null ? '' : String(fileId),
+                armedAt: Date.now(),
+                fieldsLogged: false,
+                mineState: 'none', // none|flight|ready|fail
+                minedText: null,
+                minedChunks: null,
+                minedSubChunks: null,
+                dumpLogged: false
+            };
+            log('info', 'tracknames session', 'route=' + route + ' hash=' + localTrackSession.hash);
+        }
+
+        function localTrackSessionActive() {
+            if (!localTrackSession) return false;
+            try {
+                if (Date.now() - localTrackSession.armedAt > 15 * 60 * 1000) {
+                    localTrackSession = null;
+                    return false;
+                }
+            } catch (e) { return false; }
+            return true;
+        }
+
+        function isGenericTrackLabel(s) {
+            var t = String(s === undefined || s === null ? '' : s).replace(/^\s+|\s+$/g, '');
+            if (!t) return true;
+            var low = t.toLowerCase();
+            if (low === 'und' || low === 'unknown' || low === 'undefined') return true;
+            return /^(track|audio|аудио|дорожка|subtitle|субтитр|sub)\s*\d*$/i.test(t) || /^\d{1,3}$/.test(t);
+        }
+
+        function fallbackTrackLabel(lang, kind, pos) {
+            var l = String(lang === undefined || lang === null ? '' : lang).replace(/^\s+|\s+$/g, '');
+            // webOS/Lampa иногда кладут сюда уже готовое имя ("русский") —
+            // тогда это не язык-код, а полноценный label.
+            if (l && !isGenericTrackLabel(l) && l.length > 4) return l;
+            var code = l.toUpperCase();
+            if (code && code !== 'UND' && code !== 'UNKNOWN') return code;
+            return (kind === 'audio' ? 'Аудио ' : 'Субтитры ') + pos;
+        }
+
+        function safeTrackLabel(track) {
+            try { return track ? String(track.label || '') : ''; } catch (e) { return ''; }
+        }
+
+        function safeTrackLang(track) {
+            try { return track ? String(track.language || track.lang || '') : ''; } catch (e) { return ''; }
+        }
+
+        // Формат из extra webOS-пейлоада (каналы/кодек из файла через демuxер платформы).
+        // Сравнение по голому ключу: 'eac3', 'e-ac-3', 'ec3' -> одно и то же.
+        var CODEC_MAP = {
+            eac3: 'E-AC-3', ec3: 'E-AC-3', ac3: 'AC-3', dts: 'DTS',
+            dtshd: 'DTS-HD', dtsma: 'DTS-HD MA', dtshdma: 'DTS-HD MA',
+            dtsexpress: 'DTS Express', truehd: 'TrueHD', mlp: 'TrueHD', mlpa: 'TrueHD',
+            aac: 'AAC', mp4a: 'AAC', opus: 'Opus', flac: 'FLAC',
+            vorbis: 'Vorbis', mp3: 'MP3', mp2: 'MP2', pcm: 'PCM', lpcm: 'PCM', sowt: 'PCM',
+            alac: 'ALAC', tta: 'TTA', wavpack: 'WavPack', wavpackv4: 'WavPack',
+            msacm: 'MS-ACM', realaudio: 'RealAudio', quicktime: 'QuickTime'
+        };
+
+        function codecDisplay(key) {
+            return CODEC_MAP[key] || (key ? key.toUpperCase().slice(0, 12) : '');
+        }
+        function codecKey(raw) {
+            try {
+                return String(raw === undefined || raw === null ? '' : raw)
+                    .replace(/^\s+|\s+$/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            } catch (e) { return ''; }
+        }
+
+        function prettyCodec(fourcc) {
+            return codecDisplay(codecKey(fourcc));
+        }
+
+        // CodecID из контейнера (-> тот же вид, что prettyCodec, чтобы сравнивать).
+        // Неизвестные суффиксы (A_AAC/MPEG4/LC) сводятся к известному префиксу.
+        function codecIdName(id) {
+            var c = codecKey(id); // 'A_EAC3' -> 'aeac3'
+            if (Object.prototype.hasOwnProperty.call(CODEC_MAP, c)) return CODEC_MAP[c];
+            var probe = c.charAt(0) === 'a' ? c.slice(1) : c;
+            if (Object.prototype.hasOwnProperty.call(CODEC_MAP, probe)) return CODEC_MAP[probe];
+            var best = '';
+            for (var k in CODEC_MAP) {
+                if (Object.prototype.hasOwnProperty.call(CODEC_MAP, k)
+                    && (probe === k || probe.indexOf(k) === 0) && k.length > best.length) best = k;
+            }
+            return best ? CODEC_MAP[best] : codecDisplay(c);
+        }
+
+        function chanLabel(n) {
+            n = Number(n);
+            if (n === 1) return '1.0';
+            if (n === 2) return '2.0';
+            if (n === 6) return '5.1';
+            if (n === 8) return '7.1';
+            return n > 0 ? n + ' ch' : '';
+        }
+
+        // ISO 639: в MKV трёхбуквенные (rus), webOS отдаёт двухбуквенные (ru).
+        function normLang(code) {
+            var c = String(code === undefined || code === null ? '' : code).replace(/^\s+|\s+$/g, '').toLowerCase();
+            var map = {
+                rus: 'ru', eng: 'en', ukr: 'uk', bel: 'be', jpn: 'ja',
+                ger: 'de', deu: 'de', fre: 'fr', fra: 'fr', spa: 'es',
+                ita: 'it', chi: 'zh', zho: 'zh', kor: 'ko', und: 'und'
+            };
+            return map[c] || c;
+        }
+
+        function isImmersive(t) {
+            try {
+                var v = t ? (t.immersive !== undefined ? t.immersive : (t.extra && t.extra.immersive)) : null;
+                return v === true || v === 1 || v === '1' || v === 'true';
+            } catch (e) { return false; }
+        }
+
+        function trackExtra(t) {
+            try { return (t && t.extra) || null; } catch (e) { return null; }
+        }
+
+        function formatFromExtra(t) {
+            var ex = trackExtra(t);
+            if (!ex) return '';
+            var parts = [];
+            var pc = prettyCodec(ex.fourCC);
+            var ch = chanLabel(ex.channels);
+            if (pc) parts.push(pc);
+            if (ch) parts.push(ch);
+            if (isImmersive(t)) parts.push('Atmos');
+            return parts.join(' ');
+        }
+
+        function natAt(list, i) {
+            try { return (list && list.length > i) ? list[i] : null; } catch (e) { return null; }
+        }
+
+        // Патч webos-объекта (именно его показывает панель на webOS).
+        // Только заполняем пустое: осмысленные метки файла не трогаем.
+        function patchWebosEntry(t, nat, kind, pos) {
+            try {
+                if (!t) return 'err';
+                if (kind !== 'audio') {
+                    var idx = pos;
+                    try { idx = (t.index !== undefined && t.index !== null) ? t.index : pos; } catch (e) {}
+                    if (idx === -1) return 'skip'; // пункт «Отключены»
+                }
+                var changed = 'kept';
+                var lang = safeTrackLang(t);
+                var natLang = safeTrackLang(nat);
+                if (!lang && natLang) {
+                    try { t.language = natLang; } catch (e) {}
+                    lang = natLang;
+                    changed = 'lang';
+                }
+                if (isGenericTrackLabel(safeTrackLabel(t))) {
+                    var fmt = kind === 'audio' ? formatFromExtra(t) : '';
+                    var natLabel = safeTrackLabel(nat);
+                    var use = fmt;
+                    if (!use && natLabel && !isGenericTrackLabel(natLabel)) use = natLabel;
+                    if (!use) {
+                        var L = String(lang || natLang || '').toUpperCase();
+                        use = (L && L !== 'UND' && L !== 'UNKNOWN')
+                            ? L
+                            : ((kind === 'audio' ? 'Аудио ' : 'Субтитры ') + (pos + 1));
+                    }
+                    try { t.label = use; } catch (e) {}
+                    changed = 'label';
+                }
+                return changed;
+            } catch (e) { return 'err'; }
+        }
+
+        // Патч нативного трека: язык подтягиваем из webos-пейлоада, label — как раньше.
+        function patchNativeEntry(t, webos, kind, pos) {
+            try {
+                if (!t) return 'err';
+                var changed = 'kept';
+                if (!safeTrackLang(t)) {
+                    var wl = safeTrackLang(webos);
+                    if (wl) { try { t.language = wl; } catch (e) {} changed = 'lang'; }
+                }
+                if (isGenericTrackLabel(safeTrackLabel(t))) {
+                    var wl2 = '';
+                    try { wl2 = safeTrackLabel(webos); } catch (e) {}
+                    var use = (!isGenericTrackLabel(wl2) && wl2) ? wl2 : '';
+                    if (!use) use = fallbackTrackLabel(safeTrackLang(t), kind, pos + 1);
+                    try { t.label = use; } catch (e) {}
+                    changed = 'label';
+                }
+                return changed;
+            } catch (e) { return 'err'; }
+        }
+
+        function panelSample(list) {
+            var out = [];
+            try {
+                var n = Math.min(list ? list.length : 0, 2);
+                for (var i = 0; i < n; i++) {
+                    var t = null;
+                    try { t = list[i]; } catch (e) { continue; }
+                    if (!t) continue;
+                    var ex = trackExtra(t);
+                    out.push({
+                        label: safeTrackLabel(t).slice(0, 40),
+                        lang: safeTrackLang(t).slice(0, 12),
+                        extra: ex ? ((ex.fourCC || '?') + '/' + (ex.channels || '?')) : '-'
+                    });
+                }
+            } catch (e) {}
+            return JSON.stringify(out).slice(0, 300);
+        }
+
+        function panelSample(list) {
+            var out = [];
+            try {
+                var n = Math.min(list ? list.length : 0, 2);
+                for (var i = 0; i < n; i++) {
+                    var t = null;
+                    try { t = list[i]; } catch (e) { continue; }
+                    if (!t) continue;
+                    var ex = trackExtra(t);
+                    out.push({
+                        label: safeTrackLabel(t).slice(0, 40),
+                        lang: safeTrackLang(t).slice(0, 12),
+                        extra: ex ? ((ex.fourCC || '?') + '/' + (ex.channels || '?')) : '-'
+                    });
+                }
+            } catch (e) {}
+            return JSON.stringify(out).slice(0, 300);
+        }
+
+        // ---------- ИМЕНА СТУДИЙ ИЗ ЗАГОЛОВКА MKV (текстовый Range) ----------
+        // Бинарь через Reguest не проходит (jQuery декодирует в текст и портит
+        // байты), но UTF-8-строки (CodecID/язык/Name) декодирование переживают.
+        // Порядок в TrackEntry: Language -> CodecID -> Name('Sn'+size+utf8).
+        // Привязка строгая: кодек чанка == fourCC слота (+язык, если оба
+        // известны), иначе слот пропускаем. Не сошлось — оставляем формат.
+        var TRACK_HEAD_BYTES = 3145728;
+        var TRACK_HEAD_NET = null;
+        var TRACK_HEAD_TEXT_CACHE = {};
+        var KNOWN_AUDIO_CODECS = ['A_AAC', 'A_MPEG/L3', 'A_AC3', 'A_EAC3',
+            'A_DTS/EXPRESS', 'A_DTS/LOSSLESS', 'A_DTS', 'A_TRUEHD', 'A_FLAC',
+            'A_OPUS', 'A_VORBIS', 'A_PCM', 'A_ALAC', 'A_TTA', 'A_WAVPACK',
+            'A_REAL', 'A_MS/ACM', 'A_QUICKTIME'];
+        var KNOWN_SUB_CODECS = ['S_TEXT/UTF8', 'S_TEXT/ASCII', 'S_TEXT/ASS',
+            'S_TEXT/SSA', 'S_TEXT/USF', 'S_HDMV/PGS', 'S_VOBSUB', 'S_DVBSUB', 'S_KATE'];
+        var TRACK_LANGS = ['rus', 'eng', 'ukr', 'bel', 'jpn', 'ger', 'fre',
+            'spa', 'ita', 'chi', 'kor', 'und'];
+
+        function trackHeadKind(url) {
+            try {
+                var path = String(url || '').split('?')[0].split('#')[0].toLowerCase();
+                if (/\.mkv$/.test(path)) return 'mkv';
+            } catch (e) {}
+            return '';
+        }
+
+        function torrentUrlParam(url, name) {
+            try {
+                var query = String(url || '').split('?')[1] || '';
+                query = query.split('#')[0];
+                var parts = query.split('&');
+                for (var i = 0; i < parts.length; i++) {
+                    var pair = parts[i].split('=');
+                    if (decodeURIComponent(pair[0] || '') === name) {
+                        return decodeURIComponent((pair.slice(1).join('=') || '').replace(/\+/g, ' '));
+                    }
+                }
+            } catch (e) {}
+            return '';
+        }
+
+        function playerTorrentProbe(data) {
+            try {
+                if (!data || !data.torrent_hash) return null;
+                var playbackUrl = String(data.url || '');
+                var base = String(tsBase() || '').replace(/\/+$/, '');
+                if (!base || !playbackUrl) return null;
+
+                var route = '';
+                if (playbackUrl.indexOf(base + '/stream/') === 0) route = 'stream';
+                else if (playbackUrl.indexOf(base + '/gst/') === 0) route = 'gst';
+                else if (playbackUrl.indexOf(base + '/play/') === 0) route = 'play';
+                else return null;
+
+                var hash = String(data.torrent_hash || torrentUrlParam(playbackUrl, 'link') || '').toLowerCase();
+                if (!/^[0-9a-f]{40,64}$/.test(hash)) return null;
+
+                var fileId = data.id;
+                if (fileId === undefined || fileId === null || String(fileId) === '') {
+                    fileId = torrentUrlParam(playbackUrl, 'index');
+                }
+                if (fileId === undefined || fileId === null || !/^\d+$/.test(String(fileId))) return null;
+
+                var path = '';
+                try { path = String(data.path || data.file_path || ''); } catch (e) {}
+                if (!path && data.file && typeof data.file === 'object') {
+                    try { path = String(data.file.path || data.file.name || ''); } catch (e) {}
+                }
+                if (!path && route === 'stream') {
+                    try {
+                        var urlPath = playbackUrl.slice((base + '/stream/').length).split('?')[0].split('#')[0];
+                        path = decodeURIComponent(urlPath);
+                    } catch (e) {}
+                }
+                if (!path || trackHeadKind(path) !== 'mkv') return null;
+
+                // Даже если штатный TorrServer-плеер использует GST/HLS, метаданные
+                // берём из исходного контейнера через обычный /stream Range endpoint.
+                var probeUrl = base + '/stream/' + encodeURIComponent(fileBase(path))
+                    + '?link=' + encodeURIComponent(hash)
+                    + '&index=' + encodeURIComponent(String(fileId)) + '&play';
+                return { url: probeUrl, hash: hash, fileId: String(fileId), route: route };
+            } catch (e) { return null; }
+        }
+
+        function armPlayerTorrentTrackSession(data) {
+            var probe = playerTorrentProbe(data);
+            if (!probe) return false;
+            if (localTrackSession && localTrackSession.route === 'torrserver'
+                && localTrackSession.hash === probe.hash.slice(0, 12)
+                && localTrackSession.fileId === probe.fileId
+                && Date.now() - localTrackSession.armedAt < 60000) {
+                // Локальный запуск уже вооружил сессию; для GST заменяем HLS URL
+                // на исходный /stream URL, сохраняя состояние/кэш.
+                localTrackSession.url = probe.url;
+                log('info', 'tracknames torrent player', 'reuse hash=' + probe.hash.slice(0, 12)
+                    + ' index=' + probe.fileId + ' source=' + probe.route);
+                return true;
+            }
+            armLocalTrackSession(probe.url, 'torrserver', probe.hash, probe.fileId);
+            log('info', 'tracknames torrent player', 'armed hash=' + probe.hash.slice(0, 12)
+                + ' index=' + probe.fileId + ' source=' + probe.route);
+            return true;
+        }
+
+        function mineChunkLang(text, codecPos) {
+            try {
+                var pre = text.slice(Math.max(0, codecPos - 10), codecPos).replace(/[^a-zA-Z]+$/, '');
+                var m = pre.match(/(rus|eng|ukr|bel|jpn|ger|fre|spa|ita|chi|kor|und)$/i);
+                return m ? m[1].toLowerCase() : '-';
+            } catch (e) { return '-'; }
+        }
+
+        function mineChunkName(chunk) {
+            try {
+                var best = '';
+                var idx = -1;
+                var body = chunk.slice(0, 1200);
+                while (true) {
+                    idx = body.indexOf('Sn', idx + 1);
+                    if (idx < 0 || idx > body.length - 6) break;
+                    var after = body.charAt(idx + 2);
+                    // Размер Name — не ASCII-буква/цифра. Иначе это слово («Snow»).
+                    if (/[A-Za-z0-9]/.test(after)) continue;
+                    var run = body.slice(idx + 3, idx + 110).match(/^[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9 .,\-()/]{1,100}/);
+                    if (!run) continue;
+                    var cand = run[0].replace(/\s+$/, '');
+                    if (!cand || cand.length < 2) continue;
+                    if (cand.indexOf('�') !== -1) continue;
+                    if (/^(A_|S_|V_)/.test(cand)) continue;
+                    if (/^\d+$/.test(cand)) continue;
+                    // Хвост от ID следующего элемента («TrackU»): одна заглавная
+                    // слитно после строчной — не часть имени. «Studio A» не трогаем.
+                    cand = cand.replace(/([a-zа-яё])[A-Z]$/, '$1');
+                    // Байт 0x55 (FlagForced) после имени: «SDHU» -> «SDH».
+                    // Короткие аббревиатуры (DUB, TVS) не укорачиваем.
+                    cand = cand.replace(/([A-Z]{2,})U$/, '$1');
+                    if (cand.length < 2) continue;
+                    if (cand.length > best.length) best = cand;
+                }
+                return best;
+            } catch (e) { return ''; }
+        }
+
+        function isKnownCodecId(hit, list) {
+            try {
+                for (var i = 0; i < list.length; i++) {
+                    if (hit === list[i] || hit.indexOf(list[i]) === 0) return true;
+                }
+            } catch (e) {}
+            return false;
+        }
+
+        function mineChunksByList(text, list, stopRe) {
+            var hits = [];
+            try {
+                var re = /[AVS]_[A-Z0-9\/_\.]+/g, m;
+                while ((m = re.exec(text)) !== null) {
+                    if (isKnownCodecId(m[0], list)) hits.push({ codec: m[0], pos: m.index });
+                }
+            } catch (e) {}
+            if (!hits.length) return null;
+            var chunks = [];
+            for (var i = 0; i < hits.length; i++) {
+                var start = hits[i].pos;
+                var end = (i + 1 < hits.length) ? hits[i + 1].pos : Math.min(start + 4096, text.length);
+                if (i === hits.length - 1) {
+                    // Последний чанк не должен залезать в чужие записи.
+                    var tail = text.slice(start, end);
+                    var cut = tail.search(stopRe);
+                    if (cut !== -1 && cut > 10) end = start + cut;
+                }
+                var chunk = text.slice(start, end);
+                chunks.push({ codec: hits[i].codec, lang: mineChunkLang(text, start), name: mineChunkName(chunk) });
+            }
+            return chunks;
+        }
+
+        function mineTrackChunks(text) {
+            return mineChunksByList(text, KNOWN_AUDIO_CODECS, /S_TEXT|S_HDMV|S_VOBSUB|S_DVBSUB|S_ASS|S_SSA|S_USF|V_[A-Z]/);
+        }
+
+        function mineSubChunks(text) {
+            return mineChunksByList(text, KNOWN_SUB_CODECS, /A_[A-Z]|V_[A-Z]/);
+        }
+
+        function chunkSlotMatch(chunk, sig) {
+            try {
+                var cc = codecIdName(chunk.codec);
+                if (sig.codec && cc && sig.codec !== cc) return false;
+                if (sig.codec && !cc) return false;
+                var cl = normLang(chunk.lang || '-');
+                var sl = normLang(sig.lang || '');
+                if (cl !== '-' && cl !== 'und' && sl && sl !== 'und' && cl !== sl) return false;
+                return true;
+            } catch (e) { return false; }
+        }
+
+        function slotSigAudioWebos(t) {
+            var ex = trackExtra(t);
+            return { codec: prettyCodec(ex ? ex.fourCC : ''), lang: safeTrackLang(t) };
+        }
+
+        // Сабы webos: без index -1 («Отключены»), порядок как в пейлоаде.
+        function subSlotsFiltered(list) {
+            var out = [];
+            try {
+                if (!list) return out;
+                for (var i = 0; i < list.length; i++) {
+                    var t = null;
+                    try { t = list[i]; } catch (e) { continue; }
+                    if (!t) continue;
+                    var idx = i;
+                    try { idx = (t.index !== undefined && t.index !== null) ? t.index : i; } catch (e) {}
+                    if (idx === -1) continue;
+                    out.push(t);
+                }
+            } catch (e) {}
+            return out;
+        }
+
+        // Строгий префикс: слоты идут с начала чанков, все чанки — текстовые,
+        // язык каждого совпадает (неизвестный с любой стороны — ок).
+        // Иначе — abort, слоты остаются как были.
+        function mineSubNamesForSlots(slots, chunks) {
+            try {
+                if (!slots || !slots.length || !chunks || !chunks.length) return null;
+                if (slots.length > chunks.length) return null;
+                if (String(chunks[0].codec || '').indexOf('S_TEXT') !== 0) return null;
+                var map = [];
+                for (var i = 0; i < slots.length; i++) {
+                    var ch = chunks[i];
+                    if (!ch || String(ch.codec || '').indexOf('S_TEXT') !== 0) return null;
+                    var sig = { codec: '', lang: safeTrackLang(slots[i]) };
+                    if (!chunkSlotMatch(ch, sig)) return null;
+                    map.push(i);
+                }
+                return { map: map, skips: 0 };
+            } catch (e) { return null; }
+        }
+
+        function slotSigAudioNative(t) {
+            return { codec: '', lang: safeTrackLang(t) };
+        }
+
+        function alignChunksToSlots(chunks, slots, sigOf) {
+            try {
+                if (!chunks || !chunks.length || !slots || !slots.length) return null;
+                var map = [], ci = 0, skips = 0;
+                for (var si = 0; si < slots.length; si++) {
+                    var sig = sigOf(slots[si]);
+                    var placed = -1;
+                    while (ci < chunks.length) {
+                        if (chunkSlotMatch(chunks[ci], sig)) { placed = ci; ci++; break; }
+                        ci++; skips++;
+                        if (skips > 2) return null;
+                    }
+                    map.push(placed);
+                }
+                return { map: map, skips: skips };
+            } catch (e) { return null; }
+        }
+
+        // Двунаправленное согласование: прямое и обратное выравнивание должны
+        // сойтись на том же чанке. Зона неоднозначности (merged-дорожка,
+        // одинаковые сигнатуры) остаётся без имён — fail closed.
+        function alignAgreed(chunks, slots, sigOf) {
+            try {
+                var fwd = alignChunksToSlots(chunks, slots, sigOf);
+                if (!fwd) return null;
+                var rchunks = chunks.slice().reverse();
+                var rslots = slots.slice().reverse();
+                var bwd = alignChunksToSlots(rchunks, rslots, sigOf);
+                if (!bwd) return null;
+                var map = [];
+                for (var i = 0; i < slots.length; i++) {
+                    var f = fwd.map[i];
+                    var b = bwd.map[slots.length - 1 - i];
+                    var bOrig = (b < 0) ? -1 : (chunks.length - 1 - b);
+                    map.push((f >= 0 && f === bOrig) ? f : -1);
+                }
+                return { map: map, skips: fwd.skips + bwd.skips };
+            } catch (e) { return null; }
+        }
+
+        function applyMinedNames(list, aligned, chunks) {
+            var applied = 0;
+            try {
+                if (!aligned || !chunks) return 0;
+                for (var i = 0; i < list.length && i < aligned.map.length; i++) {
+                    var ci = aligned.map[i];
+                    if (ci < 0 || ci >= chunks.length) continue;
+                    var name = String(chunks[ci].name || '').replace(/^\s+|\s+$/g, '');
+                    if (!name) continue;
+                    var t = null;
+                    try { t = list[i]; } catch (e) { continue; }
+                    if (!t) continue;
+                    var cur = safeTrackLabel(t);
+                    if (isGenericTrackLabel(cur) || cur === formatFromExtra(t)) {
+                        try { t.label = name; applied++; } catch (e) {}
+                    }
+                }
+            } catch (e) {}
+            return applied;
+        }
+
+        function subtitleLabelIsOnlyLanguage(track) {
+            var label = safeTrackLabel(track).replace(/^\s+|\s+$/g, '');
+            if (!label || isGenericTrackLabel(label)) return true;
+            var lang = normLang(safeTrackLang(track));
+            if (!lang) return false;
+            if (normLang(label) === lang) return true;
+            try {
+                var name = String(track && track.languageName || '').replace(/^\s+|\s+$/g, '');
+                if (name && label.toLowerCase() === name.toLowerCase()) return true;
+            } catch (e) {}
+            return false;
+        }
+
+        function applyMinedSubNames(list, aligned, chunks) {
+            var applied = 0;
+            try {
+                if (!aligned || !chunks) return 0;
+                for (var i = 0; i < list.length && i < aligned.map.length; i++) {
+                    var ci = aligned.map[i];
+                    if (ci < 0 || ci >= chunks.length) continue;
+                    var name = String(chunks[ci].name || '').replace(/^\s+|\s+$/g, '');
+                    if (!name) continue;
+                    var track = null;
+                    try { track = list[i]; } catch (e) { continue; }
+                    if (!track || !subtitleLabelIsOnlyLanguage(track)) continue;
+                    try { track.label = name; applied++; } catch (e) {}
+                }
+            } catch (e) {}
+            return applied;
+        }
+
+        function trackListHasGeneric(list) {
+            try {
+                if (!list) return false;
+                for (var i = 0; i < list.length; i++) {
+                    var t = null;
+                    try { t = list[i]; } catch (e) { continue; }
+                    if (t && isGenericTrackLabel(safeTrackLabel(t))) return true;
+                }
+            } catch (e) {}
+            return false;
+        }
+
+        function startTrackHeadMine(session, url) {
+            if (!session || session.mineState !== 'none') return;
+            session.mineState = 'flight';
+            var done = function(text, how) {
+                try {
+                    if (session !== localTrackSession) return;
+                    if (text && text.length > 50 * 1024 && text.indexOf('A_') !== -1) {
+                        try { TRACK_HEAD_TEXT_CACHE[url] = text; } catch (e) {}
+                        try {
+                            var keys = Object.keys(TRACK_HEAD_TEXT_CACHE);
+                            if (keys.length > 3) delete TRACK_HEAD_TEXT_CACHE[keys[0]];
+                        } catch (e) {}
+                        session.minedText = text;
+                        session.mineState = 'ready';
+                        log('info', 'tracknames titles', 'head ok how=' + how + ' len=' + text.length);
+                        scheduleTrackEnrich('titles', 200);
+                    } else {
+                        session.mineState = 'fail';
+                        log('error', 'tracknames titles fail', 'how=' + how + ' len=' + (text ? text.length : 0));
+                    }
+                } catch (e) {}
+            };
+            var cached = null;
+            try { cached = TRACK_HEAD_TEXT_CACHE[url] || null; } catch (e) {}
+            if (cached) { done(cached, 'cache'); return; }
+            try {
+                if (!TRACK_HEAD_NET) TRACK_HEAD_NET = new Lampa.Reguest();
+                TRACK_HEAD_NET.silent(url, function(data) { done(String(data || ''), 'net'); },
+                    function() { done('', 'net'); },
+                    null, { timeout: 15000, dataType: 'text', headers: { Range: 'bytes=0-' + (TRACK_HEAD_BYTES - 1) } });
+            } catch (e) { done('', 'exc'); }
+        }
+
+        // Подача списка в панель с меткой «своих» вызовов для спая.
+        function submitTrackList(kind, list, reason) {
+            try {
+                if (!list || !list.length) return false;
+                if (kind === 'audio') {
+                    if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setTracks === 'function') {
+                        localTrackSelfPanelCall = true;
+                        try { Lampa.PlayerPanel.setTracks(list); } catch (e) {}
+                        localTrackSelfPanelCall = false;
+                        return true;
+                    }
+                } else {
+                    if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setSubs === 'function') {
+                        localTrackSelfPanelCall = true;
+                        try { Lampa.PlayerPanel.setSubs(list); } catch (e) {}
+                        localTrackSelfPanelCall = false;
+                        return true;
+                    }
+                }
+            } catch (e) {}
+            return false;
+        }
+
+        function sliceNative(list) {
+            try { return (list && list.length) ? [].slice.call(list) : null; } catch (e) { return null; }
+        }
+
+        function enrichLocalTrackLabels(reason) {
+            if (!trackNamesEnabled() || !localTrackSessionActive()) return;
+            var video = null;
+            try {
+                video = Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function'
+                    ? Lampa.PlayerVideo.video() : null;
+            } catch (e) { return; }
+            if (!video) return;
+            var audio = null, subs = null;
+            try { audio = video.audioTracks || null; } catch (e) {}
+            try { subs = video.textTracks || null; } catch (e) {}
+            var wA = webosAudioCache, wS = webosSubsCache;
+            var wACount = 0, wSCount = 0, natLangCount = 0;
+            try { wACount = wA ? wA.length : 0; } catch (e) {}
+            try { wSCount = wS ? wS.length : 0; } catch (e) {}
+            try {
+                if (audio) for (var li = 0; li < audio.length; li++) {
+                    if (safeTrackLang(natAt(audio, li))) natLangCount++;
+                }
+            } catch (e) {}
+            // Диагностика (1 раз при непустых списках): что реально лежит в объектах.
+            if (!localTrackSession.fieldsLogged && ((audio && audio.length) || wACount)) {
+                localTrackSession.fieldsLogged = true;
+                try {
+                    var wAKeys = '', natKeys = '';
+                    try { wAKeys = (wA && wA[0]) ? Object.keys(wA[0]).join(',') : ''; } catch (e) {}
+                    try { natKeys = (audio && audio[0]) ? Object.keys(audio[0]).join(',') : ''; } catch (e) {}
+                    try {
+                        var wAProto = [];
+                        if (wA && wA[0]) for (var kp in wA[0]) wAProto.push(kp);
+                        if (wAProto.length) wAKeys += ' |enum:' + wAProto.slice(0, 20).join(',');
+                    } catch (e) {}
+                    log('info', 'tracknames fields', 'reason=' + reason
+                        + ' route=' + localTrackSession.route
+                        + ' webos_audio_keys=' + wAKeys.slice(0, 300)
+                        + ' native_audio_keys=' + natKeys.slice(0, 200)
+                        + ' webos_audio=' + panelSample(wA)
+                        + ' webos_subs=' + panelSample(wS)
+                        + ' native_audio=' + panelSample(audio)
+                        + ' native_subs=' + panelSample(subs));
+                } catch (e) {}
+            }
+            var wChanged = { lang: 0, label: 0, kept: 0, skip: 0 };
+            var nChanged = { lang: 0, label: 0, kept: 0 };
+            var i, r;
+            if (wA && wA.length) {
+                for (i = 0; i < wA.length; i++) {
+                    r = patchWebosEntry(natAt(wA, i), natAt(audio, i), 'audio', i);
+                    if (wChanged[r] !== undefined) wChanged[r]++;
+                }
+            }
+            if (wS && wS.length) {
+                for (i = 0; i < wS.length; i++) {
+                    r = patchWebosEntry(natAt(wS, i), natAt(subs, i), 'subs', i);
+                    if (wChanged[r] !== undefined) wChanged[r]++;
+                }
+            }
+            if (audio && audio.length) {
+                for (i = 0; i < audio.length; i++) {
+                    r = patchNativeEntry(natAt(audio, i), natAt(wA, i), 'audio', i);
+                    if (nChanged[r] !== undefined) nChanged[r]++;
+                }
+            }
+            if (subs && subs.length) {
+                for (i = 0; i < subs.length; i++) {
+                    r = patchNativeEntry(natAt(subs, i), natAt(wS, i), 'subs', i);
+                    if (nChanged[r] !== undefined) nChanged[r]++;
+                }
+            }
+            // Имена студий из заголовка MKV: строгая привязка по кодеку/языку.
+            // Не сошлось — слот молча остаётся на формате.
+            var minedInfo = '';
+            try {
+                var st = localTrackSession;
+                if (trackHeadKind(st.url) === 'mkv') {
+                    if (st.mineState === 'ready' && st.minedText) {
+                        var chunks = st.minedChunks;
+                        if (!chunks) {
+                            chunks = mineTrackChunks(st.minedText);
+                            st.minedChunks = chunks;
+                        }
+                        if (chunks && chunks.length) {
+                            var useWebos = wACount > 0;
+                            var slots = useWebos ? wA : sliceNative(audio);
+                            var sigOf = useWebos ? slotSigAudioWebos : slotSigAudioNative;
+                            // Дамп для диагностики привязки: все слоты и чанки одной строкой.
+                            if (!st.dumpLogged) {
+                                st.dumpLogged = true;
+                                try {
+                                var dumpS = [], dumpC = [];
+                                for (var di = 0; di < slots.length; di++) {
+                                    var ds = slots[di], dex = trackExtra(ds);
+                                    dumpS.push(normLang(safeTrackLang(ds)) + '/' + (dex ? dex.fourCC : '?') + '/' + (dex ? dex.channels : '?'));
+                                }
+                                for (var dj = 0; dj < chunks.length; dj++) dumpC.push(chunks[dj].codec + '/' + chunks[dj].lang);
+                                log('info', 'tracknames dump', 'route=' + localTrackSession.route
+                                    + ' slots[' + dumpS.join(',') + '] chunks[' + dumpC.join(',') + ']');
+                                try {
+                                    // Сабы: какие поля у пейлоада и что видно в заголовке.
+                                    var subChunks = mineSubChunks(st.minedText);
+                                    var subKeys = '', sub0 = '', subSlots = [];
+                                    try {
+                                        if (wS) {
+                                            for (var dsi = 0; dsi < wS.length; dsi++) {
+                                                var dst = null;
+                                                try { dst = wS[dsi]; } catch (e) { continue; }
+                                                if (!dst) continue;
+                                                var didx = '?';
+                                                try { didx = (dst.index !== undefined && dst.index !== null) ? dst.index : dsi; } catch (e) {}
+                                                subSlots.push(didx + ':' + normLang(safeTrackLang(dst)));
+                                                if (dsi === 1 || (dsi === 0 && wS.length === 1)) {
+                                                    try { subKeys = Object.keys(dst).join(','); } catch (e) {}
+                                                    try { sub0 = JSON.stringify(dst).slice(0, 250); } catch (e) {}
+                                                }
+                                            }
+                                        }
+                                    } catch (e) {}
+                                    var subFirst = '';
+                                    try {
+                                        if (subChunks) {
+                                            var sf = [];
+                                            for (var sci = 0; sci < Math.min(6, subChunks.length); sci++) {
+                                                sf.push(subChunks[sci].codec + '/' + subChunks[sci].lang);
+                                            }
+                                            subFirst = sf.join(',');
+                                        }
+                                    } catch (e) {}
+                                    log('info', 'tracknames subdump', 'route=' + localTrackSession.route
+                                        + ' subslots[' + subSlots.join(',') + ']'
+                                        + ' subchunks=' + (subChunks ? subChunks.length : 0) + ' first[' + subFirst + ']'
+                                        + ' subkeys=' + String(subKeys).slice(0, 300)
+                                        + ' sub0=' + String(sub0).slice(0, 300));
+                                } catch (e) {}
+                                } catch (e) {}
+                            }
+                            if (slots && slots.length && (useWebos || chunks.length === slots.length)) {
+                                var al = alignAgreed(chunks, slots, sigOf);
+                                if (al) {
+                                    var applied = applyMinedNames(slots, al, chunks);
+                                    // Нативы идут в том же порядке — дублируем той же картой.
+                                    if (useWebos && audio && audio.length === slots.length) {
+                                        applied += applyMinedNames(sliceNative(audio), al, chunks);
+                                    }
+                                    minedInfo = 'chunks=' + chunks.length + ' slots=' + slots.length
+                                        + ' skips=' + al.skips + ' applied=' + applied;
+                                } else minedInfo = 'chunks=' + chunks.length + ' slots=' + slots.length + ' align=fail';
+                            } else minedInfo = 'chunks=' + (chunks ? chunks.length : 0)
+                                + ' slots=' + (slots ? slots.length : 0) + ' count=mismatch';
+                            // Сабы: строгий префикс текстовых чанков.
+                            try {
+                                var subSlots = subSlotsFiltered(wACount ? wS : sliceNative(subs));
+                                if (subSlots.length) {
+                                    if (!st.minedSubChunks) st.minedSubChunks = mineSubChunks(st.minedText);
+                                    var subChunks = st.minedSubChunks;
+                                    if (subChunks && subChunks.length) {
+                                        var sal = mineSubNamesForSlots(subSlots, subChunks);
+                                        if (sal) {
+                                            var sapplied = applyMinedSubNames(subSlots, sal, subChunks);
+                                            minedInfo += ' subchunks=' + subChunks.length + ' subslots=' + subSlots.length
+                                                + ' subapplied=' + sapplied;
+                                        } else minedInfo += ' subchunks=' + subChunks.length + ' subslots=' + subSlots.length + ' subalign=fail';
+                                    } else minedInfo += ' nosubchunks';
+                                }
+                            } catch (e) {}
+                        } else minedInfo = 'nochunks';
+                    } else if (st.mineState === 'none' && (trackListHasGeneric(wA) || trackListHasGeneric(audio) || trackListHasGeneric(wS) || trackListHasGeneric(subs))) {
+                        startTrackHeadMine(st, st.url);
+                        minedInfo = 'fetch=start';
+                    } else minedInfo = 'mine=' + st.mineState;
+                }
+            } catch (e) { minedInfo = 'exc'; }
+            // Подаём в панель webos-пейлоад (его показывает webOS), иначе нативы.
+            // Поздний пейлоад ядра перезаписывает панель — поэтому подаём каждый раз.
+            var subA = false, subS = false;
+            if (wACount) subA = submitTrackList('audio', wA, reason);
+            else if (audio && audio.length) subA = submitTrackList('audio', sliceNative(audio), reason);
+            if (wSCount) subS = submitTrackList('subs', wS, reason);
+            else if (subs && subs.length) subS = submitTrackList('subs', sliceNative(subs), reason);
+            try {
+                log('info', 'tracknames enriched', 'reason=' + reason
+                    + ' route=' + localTrackSession.route
+                    + ' webos_audio=' + wACount + ' webos_subs=' + wSCount
+                    + ' native_audio=' + (audio ? audio.length : 0) + '(' + natLangCount + 'lang)'
+                    + ' native_subs=' + (subs ? subs.length : 0)
+                    + ' webos_patch=' + wChanged.lang + 'lang+' + wChanged.label + 'label'
+                    + ' native_patch=' + nChanged.lang + 'lang+' + nChanged.label + 'label'
+                    + ' submitted=' + (subA ? 'a' : '-') + (subS ? 's' : '-')
+                    + (minedInfo ? ' titles[' + minedInfo + ']' : ''));
+            } catch (e) {}
+        }
+
+        function refreshLocalTrackPanel() {
+            // Подача идёт из enrich (нужен актуальный пейлоад); оставлено для совместимости.
+        }
+
+        function scheduleTrackEnrich(reason, delay) {
+            try {
+                setTimeout(function() {
+                    try { enrichLocalTrackLabels(reason); } catch (e) {}
+                }, delay || 400);
+            } catch (e) {}
+        }
+
+        // Спай панели: кто и с чем вызывает setTracks/setSubs (гонка с ядром видна здесь).
+        function installLocalTrackPanelSpy() {
+            if (localTrackPanelSpyInstalled) return;
+            localTrackPanelSpyInstalled = true;
+            try {
+                if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setTracks === 'function') {
+                    var origT = Lampa.PlayerPanel.setTracks.bind(Lampa.PlayerPanel);
+                    Lampa.PlayerPanel.setTracks = function(list) {
+                        try {
+                            log('info', 'tracknames panel',
+                                'setTracks self=' + (localTrackSelfPanelCall ? 1 : 0)
+                                + ' len=' + (list && list.length ? list.length : 0)
+                                + ' sample=' + panelSample(list));
+                        } catch (e) {}
+                        return origT(list);
+                    };
+                }
+                if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setSubs === 'function') {
+                    var origS = Lampa.PlayerPanel.setSubs.bind(Lampa.PlayerPanel);
+                    Lampa.PlayerPanel.setSubs = function(list) {
+                        try {
+                            log('info', 'tracknames panel',
+                                'setSubs self=' + (localTrackSelfPanelCall ? 1 : 0)
+                                + ' len=' + (list && list.length ? list.length : 0)
+                                + ' sample=' + panelSample(list));
+                        } catch (e) {}
+                        return origS(list);
+                    };
+                }
+            } catch (e) {}
+        }
+
+        function installLocalTrackNames() {
+            if (localTrackNamesInstalled) return;
+            localTrackNamesInstalled = true;
+            installLocalTrackPanelSpy();
+            try {
+                if (Lampa.Player && Lampa.Player.listener && Lampa.Player.listener.follow) {
+                    Lampa.Player.listener.follow('start', function(data) {
+                        webosAudioCache = null;
+                        webosSubsCache = null;
+                        localTrackSessionResetSubmit();
+                        var torrentSessionArmed = armPlayerTorrentTrackSession(data);
+                        if (!torrentSessionArmed && localTrackSession
+                            && !(localTrackSession.route === 'nginx'
+                                && diagnosticUrlMatches(data, localTrackSession.url, 0))) {
+                            localTrackSession = null;
+                        }
+                        scheduleTrackEnrich('start', 800);
+                        // Поздний webos-пейлоад перезаписывает панель — догоняем.
+                        scheduleTrackEnrich('late2s', 2000);
+                        scheduleTrackEnrich('late6s', 6000);
+                        scheduleTrackEnrich('late12s', 12000);
+                    });
+                    Lampa.Player.listener.follow('destroy', function() {
+                        localTrackSession = null;
+                        webosAudioCache = null;
+                        webosSubsCache = null;
+                    });
+                }
+            } catch (e) {}
+            try {
+                var PV = Lampa.PlayerVideo;
+                if (PV && PV.listener && PV.listener.follow) {
+                    ['tracks', 'subs', 'canplay'].forEach(function(ev) {
+                        PV.listener.follow(ev, function() { scheduleTrackEnrich(ev, 400); });
+                    });
+                    PV.listener.follow('webos_tracks', function(d) {
+                        try { webosAudioCache = (d && d.tracks) || null; } catch (e) { webosAudioCache = null; }
+                        scheduleTrackEnrich('webos_tracks', 200);
+                    });
+                    PV.listener.follow('webos_subs', function(d) {
+                        try { webosSubsCache = (d && d.subs) || null; } catch (e) { webosSubsCache = null; }
+                        scheduleTrackEnrich('webos_subs', 200);
+                    });
+                }
+            } catch (e) {}
+        }
+
         function playNginxFile(rec, file, relativePath) {
             var url = nginxBaseUrl() + relativePath;
             var title = fileBase(file.name) || rec.name || 'Видео';
@@ -655,6 +1612,7 @@
 
             log('info', 'nginx play start', 'hash=' + String(rec.hash || '').slice(0, 12)
                 + ' size=' + formatSize(file.size));
+            armLocalTrackSession(url, 'nginx', rec.hash);
             try {
                 Lampa.Player.play({ url: url, title: title, timeline: timeline });
             } catch (e) {
@@ -858,22 +1816,218 @@
             return cardTagContext({ id: cardId, source: catalog }, typeHint || queryParam('media'));
         }
 
-        function bindCardContext(item) {
+        function bindCardContext(item, diagnostics) {
             if (isQbCtx(item)) return null;
             var active = null;
             try {
                 if (Lampa.Activity && typeof Lampa.Activity.active === 'function') active = Lampa.Activity.active();
             } catch (e) {}
-            if (!active || typeof active !== 'object' || active.component !== 'torrents') return null;
-
-            var cards = [];
-            if (active.movie && typeof active.movie === 'object') cards.push(active.movie);
-            if (active.card && typeof active.card === 'object' && cards.indexOf(active.card) === -1) cards.push(active.card);
-            for (var i = 0; i < cards.length; i++) {
-                var context = cardTagContext(cards[i]);
-                if (context) return context;
+            var component = '';
+            try { component = active && typeof active === 'object' ? String(active.component || '') : ''; } catch (e) {}
+            if (!active || typeof active !== 'object' || (component !== 'torrents' && component !== 'full')) {
+                if (diagnostics) diagnostics.component = component === 'torrents' || component === 'full' ? component : (component ? 'other' : 'none');
+                return null;
             }
-            return cardTagContextFromRoute();
+            if (diagnostics) diagnostics.component = component;
+
+            // The active activity is the event candidate here: torrent menus may
+            // be opened from either the torrents activity or a Full-card flow.
+            return localCardContextFromFull(active, diagnostics);
+        }
+
+        function exactCardIdentity(card) {
+            if (!card || typeof card !== 'object') return null;
+            var catalog = encodeTagToken(card.source);
+            var cardId = encodeTagToken(card.id);
+            if (!catalog || !cardId) return null;
+            return {
+                catalog: catalog,
+                cardId: cardId,
+                catalogName: decodeURIComponent(catalog),
+                cardIdValue: decodeURIComponent(cardId)
+            };
+        }
+
+        function cardHasUnresolvedType(card, hint, routeType) {
+            if (!card || typeof card !== 'object') return false;
+            var typeKeys = ['type', 'mediaType', 'media_type'];
+            for (var i = 0; i < typeKeys.length; i++) {
+                var value = card[typeKeys[i]];
+                if (value !== undefined && value !== null && String(value).replace(/^\s+|\s+$/g, '')) return false;
+            }
+            if (hint || (routeType === 'movie' || routeType === 'tv')) return false;
+            var firstAirDate = card.first_air_date;
+            var releaseDate = card.release_date;
+            var hasFirstAirDate = firstAirDate !== undefined && firstAirDate !== null
+                && String(firstAirDate).replace(/^\s+|\s+$/g, '') !== '';
+            var hasReleaseDate = releaseDate !== undefined && releaseDate !== null
+                && String(releaseDate).replace(/^\s+|\s+$/g, '') !== '';
+            return hasFirstAirDate === hasReleaseDate;
+        }
+
+        function typeEvidenceConflicts(card, requestedType) {
+            if (!card || typeof card !== 'object') return true;
+            var typeKeys = ['type', 'mediaType', 'media_type'];
+            for (var i = 0; i < typeKeys.length; i++) {
+                var value = card[typeKeys[i]];
+                if (value === undefined || value === null || !String(value).replace(/^\s+|\s+$/g, '')) continue;
+                value = String(value).toLowerCase().replace(/^\s+|\s+$/g, '');
+                if (value !== 'movie' && value !== 'tv') return true;
+                if (value !== requestedType) return true;
+            }
+
+            var hasFirstAirDate = card.first_air_date !== undefined && card.first_air_date !== null
+                && String(card.first_air_date).replace(/^\s+|\s+$/g, '') !== '';
+            var hasReleaseDate = card.release_date !== undefined && card.release_date !== null
+                && String(card.release_date).replace(/^\s+|\s+$/g, '') !== '';
+            var hasTvStructure = Number(card.number_of_seasons) > 0
+                || (Array.isArray(card.seasons) && card.seasons.length > 0)
+                || (Array.isArray(card.episode_run_time) && card.episode_run_time.length > 0);
+            if (requestedType === 'movie' && (hasFirstAirDate || hasTvStructure)) return true;
+            if (requestedType === 'tv' && hasReleaseDate) return true;
+            return false;
+        }
+
+        function cardTypeEvidence(card) {
+            if (!card || typeof card !== 'object') return '';
+            var found = '';
+            var typeKeys = ['type', 'mediaType', 'media_type'];
+            for (var i = 0; i < typeKeys.length; i++) {
+                var value = card[typeKeys[i]];
+                if (value === undefined || value === null || !String(value).replace(/^\s+|\s+$/g, '')) continue;
+                value = String(value).toLowerCase().replace(/^\s+|\s+$/g, '');
+                if (value !== 'movie' && value !== 'tv') return '';
+                if (found && found !== value) return '';
+                found = value;
+            }
+            if (found) return found;
+
+            var hasFirstAirDate = card.first_air_date !== undefined && card.first_air_date !== null
+                && String(card.first_air_date).replace(/^\s+|\s+$/g, '') !== '';
+            var hasReleaseDate = card.release_date !== undefined && card.release_date !== null
+                && String(card.release_date).replace(/^\s+|\s+$/g, '') !== '';
+            if (hasFirstAirDate !== hasReleaseDate) return hasFirstAirDate ? 'tv' : 'movie';
+
+            if (Number(card.number_of_seasons) > 0
+                || (Array.isArray(card.seasons) && card.seasons.length > 0)
+                || (Array.isArray(card.episode_run_time) && card.episode_run_time.length > 0)) return 'tv';
+            return '';
+        }
+
+        function askManualBindType(rec, identity, back, item) {
+            log('info', 'tag bind type manual choice', 'source=' + identity.catalogName
+                + ' id=' + identity.cardIdValue);
+            try {
+                Lampa.Select.show({
+                    title: 'Не удалось определить тип карточки — выберите вручную',
+                    items: [
+                        { title: 'Фильм', mediaType: 'movie' },
+                        { title: 'Сериал', mediaType: 'tv' }
+                    ],
+                    selected: 0,
+                    onBack: function() {
+                        qbRefocus(back, item);
+                    },
+                    onSelect: function(selected) {
+                        qbRefocus(back, item);
+                        var type = selected && selected.mediaType;
+                        if (type !== 'movie' && type !== 'tv') return;
+                        var context = cardTagContext({
+                            source: identity.catalogName,
+                            id: identity.cardIdValue,
+                            type: type
+                        }, type);
+                        if (context) bindTorrentToCard(rec, context, back, item);
+                    }
+                });
+            } catch (e) {
+                log('error', 'tag bind type chooser fail', String(e && e.message || e).slice(0, 120));
+                showTagBindResult('Не удалось открыть выбор типа карточки', 'error');
+            }
+        }
+
+        function resolveDeferredBindContext(rec, identity, back, item) {
+            if (!supportedCardSource(identity.catalogName)) {
+                log('info', 'tag bind type resolve skipped', 'reason=source_unavailable');
+                askManualBindType(rec, identity, back, item);
+                return;
+            }
+            var methods = ['movie', 'tv'];
+            var results = {};
+            var completed = 0;
+            var finished = false;
+
+            function finishOne(method, data, error) {
+                if (finished || results[method]) return;
+                results[method] = { data: data, error: !!error };
+                completed++;
+                if (completed !== methods.length) return;
+                finished = true;
+
+                var exact = [];
+                methods.forEach(function(methodName) {
+                    var dataResult = results[methodName].data;
+                    var card = dataResult && dataResult.movie;
+                    if (!card || typeof card !== 'object'
+                        || String(card.id) !== identity.cardIdValue
+                        || (card.source !== undefined && card.source !== null
+                            && String(card.source).replace(/^\s+|\s+$/g, '') !== ''
+                            && String(card.source) !== identity.catalogName)
+                        || typeEvidenceConflicts(card, methodName)
+                        || cardTypeEvidence(card) !== methodName) return;
+                    exact.push(methodName);
+                });
+                if (exact.length !== 1) {
+                    var errorCount = methods.filter(function(methodName) {
+                        return results[methodName] && results[methodName].error;
+                    }).length;
+                    log('info', 'tag bind type resolve unresolved', 'verified=' + exact.length
+                        + ' api_errors=' + errorCount);
+                    askManualBindType(rec, identity, back, item);
+                    return;
+                }
+
+                var context = cardTagContext({
+                    source: identity.catalogName,
+                    id: identity.cardIdValue,
+                    type: exact[0]
+                }, exact[0]);
+                if (!context) {
+                    showTagBindResult('Не удалось сформировать точную привязку карточки', 'error');
+                    return;
+                }
+                bindTorrentToCard(rec, context, back, item);
+            }
+
+            methods.forEach(function(method) {
+                var called = false;
+                function done(data) {
+                    if (called) return;
+                    called = true;
+                    var apiError = !data || typeof data !== 'object'
+                        || !!data.error || data.success === false
+                        || data.status_code !== undefined || !!data.status_message;
+                    finishOne(method, data, apiError);
+                }
+                function fail() {
+                    if (called) return;
+                    called = true;
+                    finishOne(method, null, true);
+                }
+                try {
+                    if (!Lampa.Api || typeof Lampa.Api.full !== 'function') {
+                        fail();
+                        return;
+                    }
+                    Lampa.Api.full({
+                        source: identity.catalogName,
+                        method: method,
+                        id: identity.cardIdValue
+                    }, done, fail);
+                } catch (e) {
+                    fail();
+                }
+            });
         }
 
         function tagList(tags) {
@@ -999,9 +2153,16 @@
             var name = element.Title || element.title || shortGuid(guid);
             var rec = torrentMap[guid];
             var qbContext = isQbCtx(item);
-            var cardContext = !qbContext ? bindCardContext(item) : null;
+            var contextDiagnostics = {};
+            var cardContext = !qbContext ? bindCardContext(item, contextDiagnostics) : null;
+            var deferredBindIdentity = !qbContext && !cardContext ? contextDiagnostics.manualCandidate : null;
             if (!qbContext && !cardContext) {
-                log('info', 'catalog context miss', 'component/type/source/card-id unavailable');
+                var shape = String(contextDiagnostics.shapes || '').replace(/[^a-zA-Z0-9_.,=;.-]/g, '').slice(0, 240);
+                log('info', 'catalog context miss', 'component=' + (contextDiagnostics.component || 'none')
+                    + ' media=' + (contextDiagnostics.media || 'none') + ' shapes=' + (shape || 'none')
+                    + ' candidate_source=' + (contextDiagnostics.candidateSource ? 1 : 0)
+                    + ' candidate_id=' + (contextDiagnostics.candidateId ? 1 : 0)
+                    + ' candidate_type=' + (contextDiagnostics.candidateType ? 1 : 0));
             }
             // back снимаем ДО show. Select одиночный: наш show(B) уничтожает
             // чужой A без восстановления — возврат всегда на контроллер до A.
@@ -1069,7 +2230,7 @@
             if (canPlayViaNginx(rec)) {
                 menu.push({ title: '▶ Смотреть напрямую (Nginx)', act: 'play_nginx' });
             }
-            if (!qbContext && cardContext) {
+            if (!qbContext && (cardContext || deferredBindIdentity)) {
                 menu.push({ title: 'Привязать к этой карточке', act: 'bind_card' });
             }
             menu.push(
@@ -1129,7 +2290,10 @@
                             playNginxRec(torrentMap[guid] || rec, item, back);
                         } else if (sel.act === 'bind_card') {
                             logSelDone();
-                            bindTorrentToCard(torrentMap[guid] || rec, cardContext, back, item);
+                            if (cardContext) bindTorrentToCard(torrentMap[guid] || rec, cardContext, back, item);
+                            else if (deferredBindIdentity) {
+                                resolveDeferredBindContext(torrentMap[guid] || rec, deferredBindIdentity, back, item);
+                            }
                         } else if (sel.act === 'delete') {
                             // B уже скрыт авто-hide Lampa — сразу Modal.
                             logSelDone();
@@ -1547,8 +2711,11 @@
             var timeline = null;
             try { timeline = Lampa.Timeline.view(fileHash); } catch (e) {}
             log('info', 'play start', 'hash=' + hash.slice(0, 12) + ' index=' + fid + ' file=' + String(title).slice(0, 80));
+            armLocalTrackSession(url, 'torrserver', hash, fid);
             try {
-                Lampa.Player.play({ url: url, title: title, torrent_hash: hash, timeline: timeline });
+                // id файла передаём штатно: сторонние панели дорожек (если стоят)
+                // резолвят по нему правильный файл раздачи.
+                Lampa.Player.play({ url: url, title: title, torrent_hash: hash, id: fid, timeline: timeline });
             } catch (e) {
                 log('error', 'player fail', String(e && e.message || e).slice(0, 200));
                 try { Lampa.Noty.show('Не удалось запустить плеер', { style: 'error' }); } catch (e2) {}
@@ -1680,7 +2847,19 @@
                     value = String(value).replace(/^\s+|\s+$/g, '').toLowerCase();
                     if (value === 'movie' || value === 'tv') return value;
                 }
-                return '';
+
+                var source = encodeTagToken(getValue(object, 'source'));
+                var id = encodeTagToken(getValue(object, 'id'));
+                if (!source || !id) return '';
+
+                var firstAirDate = getValue(object, 'first_air_date');
+                var releaseDate = getValue(object, 'release_date');
+                var hasFirstAirDate = firstAirDate !== undefined && firstAirDate !== null
+                    && String(firstAirDate).replace(/^\s+|\s+$/g, '') !== '';
+                var hasReleaseDate = releaseDate !== undefined && releaseDate !== null
+                    && String(releaseDate).replace(/^\s+|\s+$/g, '') !== '';
+                if (hasFirstAirDate === hasReleaseDate) return '';
+                return hasFirstAirDate ? 'tv' : 'movie';
             }
 
             function rememberContainer(name, object) {
@@ -1689,7 +2868,9 @@
             }
 
             function addCard(value, hint) {
-                if (value && typeof value === 'object') candidates.push({ card: value, hint: hint || '' });
+                if (value && typeof value === 'object') {
+                    candidates.push({ card: value, hint: candidateTypeHint(value) || hint || '' });
+                }
             }
 
             function walkHolder(name, holder, depth) {
@@ -1739,6 +2920,44 @@
                 if (context) return context;
             }
             if (diagnostics) {
+                var hasCandidateSource = false;
+                var hasCandidateId = false;
+                var hasCandidateType = false;
+                var deferredIdentity = null;
+                for (var candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+                    var candidate = candidates[candidateIndex];
+                    var candidateIdentity = exactCardIdentity(candidate.card);
+                    if (candidateIdentity) {
+                        hasCandidateSource = true;
+                        hasCandidateId = true;
+                        if (!deferredIdentity && cardHasUnresolvedType(candidate.card, candidate.hint, routeType)) {
+                            deferredIdentity = candidateIdentity;
+                        }
+                    } else if (candidate.card && typeof candidate.card === 'object') {
+                        hasCandidateSource = hasCandidateSource || !!encodeTagToken(candidate.card.source);
+                        hasCandidateId = hasCandidateId || !!encodeTagToken(candidate.card.id);
+                    }
+                    if (candidate.hint || routeType === 'movie' || routeType === 'tv') hasCandidateType = true;
+                    else if (candidate.card && typeof candidate.card === 'object') {
+                        var typeFields = ['type', 'mediaType', 'media_type'];
+                        for (var typeIndex = 0; typeIndex < typeFields.length; typeIndex++) {
+                            var typeValue = candidate.card[typeFields[typeIndex]];
+                            if (typeValue !== undefined && typeValue !== null
+                                && String(typeValue).replace(/^\s+|\s+$/g, '')) hasCandidateType = true;
+                        }
+                        var firstDate = candidate.card.first_air_date;
+                        var releaseDate = candidate.card.release_date;
+                        var hasFirstDate = firstDate !== undefined && firstDate !== null
+                            && String(firstDate).replace(/^\s+|\s+$/g, '') !== '';
+                        var hasRelease = releaseDate !== undefined && releaseDate !== null
+                            && String(releaseDate).replace(/^\s+|\s+$/g, '') !== '';
+                        if (hasFirstDate !== hasRelease) hasCandidateType = true;
+                    }
+                }
+                diagnostics.manualCandidate = deferredIdentity;
+                diagnostics.candidateSource = hasCandidateSource ? 1 : 0;
+                diagnostics.candidateId = hasCandidateId ? 1 : 0;
+                diagnostics.candidateType = hasCandidateType ? 1 : 0;
                 diagnostics.active = active && active.component === 'full' ? 'full' : (active ? 'other' : 'none');
                 diagnostics.media = routeType ? 'present' : 'none';
                 diagnostics.shapes = containers.map(function(entry) {
@@ -2258,8 +3477,11 @@
                 local_torrents_highlight_password: { ru: 'Пароль', en: 'Password' },
                 local_torrents_highlight_debug: { ru: 'Отладка (логи на коллектор)', en: 'Debug (logs to collector)' },
                 local_torrents_highlight_collector: { ru: 'URL коллектора логов', en: 'Log collector URL' },
+                local_torrents_highlight_tracknames: { ru: 'Имена дорожек и субтитров (локально)', en: 'Local track/subtitle names' },
                 local_torrents_highlight_my_torrents: { ru: 'Мои торренты', en: 'My torrents' }
             });
+            // Слушаем и штатные torrent-пуски Lampa, не только свои локальные меню.
+            installLocalTrackNames();
             registerLocalTorrentRow();
 
             Lampa.Template.add('local_torrents_highlight_css', [
@@ -2372,6 +3594,13 @@
                 param: { name: 'local_torrents_highlight_collector', type: 'input', values: '', placeholder: 'http://192.168.1.1:9101/log', default: 'http://192.168.1.1:9101/log' },
                 field: { name: Lampa.Lang.translate('local_torrents_highlight_collector') },
                 onChange: function() { resetCache(); }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'local_torrents_highlight',
+                param: { name: 'local_torrents_highlight_tracknames', type: 'trigger', default: true },
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_tracknames') },
+                onChange: function() {}
             });
 
             try {
