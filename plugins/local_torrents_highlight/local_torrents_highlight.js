@@ -7,7 +7,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-14T12-00';
+        var __BUILD__ = '2026-12-15T16-59';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -41,6 +41,7 @@
         // torrents without a URL comment for exact tagged-card lookups.
         var torrentMap = {};
         var torrentsByHash = {};
+        var ambiguousComments = {};
         var catalogCacheReady = false;
         var catalogRowWaiters = [];
         var initialCatalogFetchStarted = false;
@@ -112,8 +113,6 @@
 
         function resetCache() {
             urlsLoaded = false;
-            torrentMap = {};
-            torrentsByHash = {};
             catalogCacheReady = false;
             notifyCatalogRowWaiters();
             pendingItems = [];
@@ -257,6 +256,7 @@
                     try {
                         var map = {};
                         var byHash = {};
+                        var comments = {};
                         (data && data.length ? data : []).forEach(function(t) {
                             var hash = String(t.hash || '').toLowerCase();
                             if (!hash) return;
@@ -274,10 +274,20 @@
                                 tags: t.tags || ''
                             };
                             byHash[hash] = rec;
-                            if (t.comment && t.comment.indexOf('http') === 0) map[t.comment] = rec;
+                            if (rec.comment) {
+                                if (!comments[rec.comment]) comments[rec.comment] = [];
+                                comments[rec.comment].push(rec);
+                            }
+                        });
+                        Object.keys(comments).forEach(function(comment) {
+                            if (comments[comment].length === 1) map[comment] = comments[comment][0];
                         });
                         torrentMap = map;
                         torrentsByHash = byHash;
+                        ambiguousComments = {};
+                        Object.keys(comments).forEach(function(comment) {
+                            if (comments[comment].length > 1) ambiguousComments[comment] = true;
+                        });
                         catalogCacheReady = true;
                         fetchOkOnce = true;
                         var fresh = {};
@@ -287,6 +297,7 @@
                     } catch (e) {
                         torrentMap = {};
                         torrentsByHash = {};
+                        ambiguousComments = {};
                         catalogCacheReady = false;
                     }
                     urlsLoaded = true;
@@ -300,6 +311,7 @@
                     urlsLoaded = true;
                     torrentMap = {};
                     torrentsByHash = {};
+                    ambiguousComments = {};
                     catalogCacheReady = false;
                     log('error', 'fetch fail', 'status=' + code);
                     notifyCatalogRowWaiters();
@@ -403,7 +415,7 @@
                     if (!p.item || !p.item.length) return;
                     var node = p.item[0];
                     if (node.ownerDocument && !$.contains(node.ownerDocument, node)) return;
-                    renderBadge(p.item, torrentMap[p.guid]);
+                    renderBadge(p.item, resolveProviderTorrent(p.element).rec);
                 } catch (e) {}
             });
             try { qbRefresh(false); } catch (e) {}
@@ -413,7 +425,7 @@
             if (urlsLoaded && pendingItems.length) {
                 var matched = 0;
                 pendingItems.forEach(function(p) {
-                    var r = torrentMap[p.guid];
+                    var r = resolveProviderTorrent(p.element).rec;
                     if (r) matched++;
                     renderBadge(p.item, r);
                 });
@@ -427,7 +439,9 @@
             var element = event.element;
             var item = event.item;
             var guid = element && element.Guid;
-            if (!element || !guid || !item) return;
+            if (!element || !item) return;
+            var resolution = resolveProviderTorrent(element);
+            if (!guid && !resolution.hash && !resolution.conflict) return;
             try {
                 if (!item.data('lth-bound')) {
                     item.data('lth-bound', true);
@@ -438,7 +452,7 @@
             if (visibleItems.length > 300) visibleItems.splice(0, visibleItems.length - 300);
             if (urlsLoaded) {
                 renderTotal++;
-                var live = torrentMap[guid];
+                var live = resolution.rec;
                 if (live) {
                     renderMatched++;
                     renderBadge(item, live);
@@ -1715,9 +1729,9 @@
         function resolveMagnet(element) {
             var m = (element.MagnetUri || '').replace(/^\s+|\s+$/g, '');
             if (m) return { magnet: m, src: 'magneturi' };
-            var h = String(element.InfoHash || '').replace(/^\s+|\s+$/g, '');
+            var h = normalizeBtih(element.InfoHash || element.infoHash || element.BTIH || element.btih || '');
             // Голый infohash качается через DHT — трекеры подтянутся с пиров
-            if (/^[0-9a-fA-F]{40}$/.test(h)) return { magnet: 'magnet:?xt=urn:btih:' + h.toLowerCase(), src: 'infohash' };
+            if (h) return { magnet: 'magnet:?xt=urn:btih:' + h, src: 'infohash' };
             var link = String(element.Link || '');
             // Jackett отдаёт .torrent через /dl/ без ".torrent" в пути: /dl/<трекер>/?jackett_apikey=..&file=...torrent
             if (/\.torrent/i.test(link) || link.indexOf('/dl/') !== -1) return { magnet: link, src: 'link' };
@@ -2151,7 +2165,16 @@
         function openTorrentMenu(element, item) {
             var guid = element.Guid;
             var name = element.Title || element.title || shortGuid(guid);
-            var rec = torrentMap[guid];
+            var resolution = resolveProviderTorrent(element);
+            if (resolution.conflict) {
+                showTagBindResult('Magnet и InfoHash не совпадают; действие отменено', 'error');
+                return;
+            }
+            if (resolution.ambiguous) {
+                showTagBindResult('Комментарий связан с несколькими раздачами; выберите торрент на экране qBittorrent', 'error');
+                return;
+            }
+            var rec = resolution.rec;
             var qbContext = isQbCtx(item);
             var contextDiagnostics = {};
             var cardContext = !qbContext ? bindCardContext(item, contextDiagnostics) : null;
@@ -2259,7 +2282,7 @@
                             var toStop = (kind === 'dl' || kind === 'up');
                             // Оптимистично красим сразу, подтверждение приедет опросом;
                             // при ошибке — откат к прежнему состоянию
-                            var live = torrentMap[guid];
+                            var live = torrentsByHash[rec.hash] || rec;
                             var prevState = live ? live.state : '';
                             if (live) {
                                 live.state = toStop
@@ -2287,12 +2310,12 @@
                             logSelDone();
                         } else if (sel.act === 'play_nginx') {
                             logSelDone();
-                            playNginxRec(torrentMap[guid] || rec, item, back);
+                            playNginxRec(torrentsByHash[rec.hash] || rec, item, back);
                         } else if (sel.act === 'bind_card') {
                             logSelDone();
-                            if (cardContext) bindTorrentToCard(torrentMap[guid] || rec, cardContext, back, item);
+                            if (cardContext) bindTorrentToCard(torrentsByHash[rec.hash] || rec, cardContext, back, item);
                             else if (deferredBindIdentity) {
-                                resolveDeferredBindContext(torrentMap[guid] || rec, deferredBindIdentity, back, item);
+                                resolveDeferredBindContext(torrentsByHash[rec.hash] || rec, deferredBindIdentity, back, item);
                             }
                         } else if (sel.act === 'delete') {
                             // B уже скрыт авто-hide Lampa — сразу Modal.
@@ -2308,6 +2331,7 @@
 
         function normalizeBtih(value) {
             value = String(value || '').replace(/^\s+|\s+$/g, '');
+            value = value.replace(/^urn:btih:/i, '');
             if (/^[0-9a-fA-F]{40}$/.test(value)) return value.toLowerCase();
             if (!/^[A-Za-z2-7]{32}$/.test(value)) return '';
             var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -2341,6 +2365,26 @@
                 infoHash: infoHash,
                 conflict: !!(magnetHash && infoHash && magnetHash !== infoHash)
             };
+        }
+
+        function resolveProviderTorrent(element) {
+            element = element || {};
+            var rawHash = element.InfoHash || element.infoHash || element.BTIH || element.btih || '';
+            var magnet = element.MagnetUri || element.Magnet || element.magnet_uri || '';
+            var btih = magnetBtih(magnet, rawHash);
+            var result = { rec: null, hash: btih.hash, conflict: btih.conflict, ambiguous: false };
+            if (btih.conflict) return result;
+            if (btih.hash && torrentsByHash[btih.hash]) {
+                result.rec = torrentsByHash[btih.hash];
+                return result;
+            }
+            var guid = String(element.Guid || '');
+            if (guid && ambiguousComments[guid]) {
+                result.ambiguous = true;
+                return result;
+            }
+            if (guid && torrentMap[guid]) result.rec = torrentMap[guid];
+            return result;
         }
 
         function infoRecords(path, onDone, onFail) {
@@ -2527,13 +2571,20 @@
                         { name: 'Отмена', onSelect: modalBack },
                         { name: 'Да, удалить', onSelect: function() {
                             modalBack();
-                            var backup = torrentMap[guid];
-                            try { delete torrentMap[guid]; renderBadge(item, null); updateVisibleBadges(); } catch (e) {}
+                            var hash = String(rec.hash || '').toLowerCase();
+                            var backup = torrentsByHash[hash];
+                            try {
+                                delete torrentsByHash[hash];
+                                if (guid && torrentMap[guid] && torrentMap[guid].hash === hash) delete torrentMap[guid];
+                                renderBadge(item, null);
+                                updateVisibleBadges();
+                            } catch (e) {}
                             apiPost('/torrents/delete', { hashes: rec.hash, deleteFiles: 'true' }, 'Удалён с файлами', function(ok) {
                                 if (!ok && backup) {
-                                    torrentMap[guid] = backup;
+                                    torrentsByHash[hash] = backup;
+                                    if (backup.comment && !ambiguousComments[backup.comment]) torrentMap[backup.comment] = backup;
                                     try { renderBadge(item, backup); updateVisibleBadges(); } catch (e) {}
-                                    log('info', 'delete revert', shortGuid(guid));
+                                    log('info', 'delete revert', hash.slice(0, 12));
                                     qbRefocus(back, item);
                                 } else if (ok) {
                                     refreshData(function() {
@@ -3426,8 +3477,52 @@
             });
         }
 
+        function openCardTorrentBindSelect(context) {
+            function showRecords() {
+                var records = Object.keys(torrentsByHash).map(function(hash) {
+                    return torrentsByHash[hash];
+                }).filter(function(rec) {
+                    return rec && rec.hash;
+                }).sort(function(a, b) {
+                    return String(a.name || '').localeCompare(String(b.name || ''))
+                        || String(a.hash).localeCompare(String(b.hash));
+                });
+                if (!records.length) {
+                    showTagBindResult('В qBittorrent нет доступных раздач для привязки', 'error');
+                    return;
+                }
+                var items = records.map(function(rec) {
+                    var pct = Math.floor((Number(rec.progress) || 0) * 100);
+                    return {
+                        title: String(rec.name || rec.hash).slice(0, 100)
+                            + ' · ' + (rec.category || 'без категории')
+                            + ' · ' + formatSize(rec.size)
+                            + ' · ' + statusLine(rec)
+                            + ' · ' + pct + '%'
+                            + ' · ' + String(rec.hash).slice(-8),
+                        hash: rec.hash
+                    };
+                });
+                showLocalSelect('Привязать существующую раздачу qB', items, function(selected) {
+                    var rec = selected && torrentsByHash[String(selected.hash || '').toLowerCase()];
+                    if (rec) bindTorrentToCard(rec, context, 'content', null);
+                });
+            }
+            if (!isEnabled()) {
+                showTagBindResult('Плагин локальных торрентов выключен', 'error');
+                return;
+            }
+            // The user may have added a torrent directly in qBittorrent moments
+            // ago; refresh before opening the picker instead of trusting cache age.
+            refreshData(function() {
+                if (catalogCacheReady) showRecords();
+                else showTagBindResult('Не удалось загрузить список qBittorrent', 'error');
+            });
+        }
+
         function onFullOptions(event) {
             if (!event || event.type !== 'options') return;
+            if (!isEnabled()) return;
             var contextDiagnostics = {};
             var context = localCardContextFromFull(event, contextDiagnostics);
             if (!context) {
@@ -3443,6 +3538,13 @@
                     + ' card-id=' + context.cardId);
                 return;
             }
+            event.options.push({
+                title: 'Привязать существующую раздачу qB',
+                onSelect: function() {
+                    returnToCardContent();
+                    openCardTorrentBindSelect(context);
+                }
+            });
             if (!catalogCacheReady) {
                 log('info', 'catalog lookup unavailable', 'catalog=' + context.catalog + ' type=' + context.type
                     + ' card-id=' + context.cardId + ' loaded=' + (urlsLoaded ? 1 : 0));
@@ -3459,8 +3561,6 @@
             event.options.push({
                 title: 'Локальные версии · ' + releases.length,
                 onSelect: function() {
-                    // Core Select closes first; its global onSelect is bypassed by
-                    // this item's callback, so return to the full-card controller.
                     returnToCardContent();
                     showLocalReleases(releases, context);
                 }
@@ -3722,8 +3822,8 @@
                     Lampa.Controller.add('content', contentDef);
                     Lampa.Controller.toggle('content');
                     qbActive = true;
-                    log('info', 'screen open', 'count=' + Object.keys(torrentMap).length + ' loaded=' + urlsLoaded + ' fetching=' + isFetching);
-                    if (!isFetching && (!urlsLoaded || !Object.keys(torrentMap).length)) {
+                    log('info', 'screen open', 'count=' + Object.keys(torrentsByHash).length + ' loaded=' + urlsLoaded + ' fetching=' + isFetching);
+                    if (!isFetching && (!urlsLoaded || !Object.keys(torrentsByHash).length)) {
                         isFetching = true;
                         fetchTorrents(function() {
                             isFetching = false;
@@ -3741,7 +3841,7 @@
                             n++;
                             if (!qbActive || n > 3) { clearInterval(wt); return; }
                             try { qbRefresh(false); } catch (e) {}
-                            if (Object.keys(torrentMap).length) clearInterval(wt);
+                            if (Object.keys(torrentsByHash).length) clearInterval(wt);
                         }, 1500);
                     })();
                 };
@@ -3749,15 +3849,17 @@
                 this.load = function() { qbRefresh(true); };
             }
 
-            function qbRow(rec, comment) {
+            function qbRow(rec, duplicateName) {
                 // Разметка один в один как штатный .torrent-item списка торрентов фильма:
                 // тот же масштаб, отступы и правила скролла из коробки.
+                var displayName = String(rec.name || rec.hash);
+                if (duplicateName) displayName += ' · ' + String(rec.hash).slice(-8);
                 var row = $('<div class="torrent-item lth-row selector layer--visible layer--render">'
-                    + '<div class="torrent-item__title">' + esc(rec.name) + '</div>'
+                    + '<div class="torrent-item__title">' + esc(displayName) + '</div>'
                     + '<div class="torrent-item__details lth-details"></div>'
                     + '</div>');
                 row.data('hash', rec.hash);
-                row.data('guid', comment);
+                row.data('guid', rec.comment || '');
                     row.on('hover:focus', function() {
                         try {
                             if (qbHtml) qbHtml.find('.lth-row.selector').removeClass('active');
@@ -3773,12 +3875,12 @@
                 row.on('hover:enter', function() {
                     // Enter — воспроизведение через TorrServer (цепочка playTorrentRec).
                     // Управление (стоп/старт/удалить) — через долгое нажатие hover:long.
-                    var live = torrentMap[comment] || rec;
+                    var live = torrentsByHash[rec.hash] || rec;
                     if (live) playTorrentRec(live, row);
-                    else openTorrentMenu({ Guid: comment, Title: rec.name }, row);
+                    else openTorrentMenu({ InfoHash: rec.hash, Guid: rec.comment, Title: rec.name }, row);
                 });
                 row.on('hover:long', function() {
-                    openTorrentMenu({ Guid: comment, Title: rec.name }, row);
+                    openTorrentMenu({ InfoHash: rec.hash, Guid: rec.comment, Title: rec.name }, row);
                 });
                 renderBadge(row, rec);
                 return row;
@@ -3811,8 +3913,8 @@
                     modalOpen = (Lampa.Select && Lampa.Select.opened && Lampa.Select.opened()) ||
                                 (Lampa.Modal && Lampa.Modal.opened && Lampa.Modal.opened());
                 } catch (e) {}
-                var keys = Object.keys(torrentMap);
-                var struct = keys.map(function(c) { return torrentMap[c].hash; }).join(',');
+                var keys = Object.keys(torrentsByHash).sort();
+                var struct = keys.join(',');
                 // Пока открыто меню/диалог — только in-place статусы, БЕЗ
                 // remove/append + collectionSet/collectionFocus: ребилд протухает
                 // item в замыканиях меню и уводит фокус из Select/Modal.
@@ -3821,8 +3923,8 @@
                 if (modalOpen) {
                     try {
                         qbHtml.find('.lth-row').each(function() {
-                            var g = $(this).data('guid');
-                            if (g) renderBadge($(this), torrentMap[g]);
+                            var hash = $(this).data('hash');
+                            if (hash) renderBadge($(this), torrentsByHash[hash]);
                         });
                     } catch (e) {}
                     return;
@@ -3838,8 +3940,15 @@
                         log('info', 'screen rebuild', 'count=' + keys.length);
                         qbHtml.find('.lth-screen-title').text('qBittorrent · ' + keys.length);
                         qbHtml.find('.lth-row').remove();
-                        keys.forEach(function(comment) {
-                            qbScroll.append(qbRow(torrentMap[comment], comment));
+                        var nameCounts = {};
+                        keys.forEach(function(hash) {
+                            var rec = torrentsByHash[hash];
+                            var nameKey = String(rec && rec.name || '');
+                            nameCounts[nameKey] = (nameCounts[nameKey] || 0) + 1;
+                        });
+                        keys.forEach(function(hash) {
+                            var rec = torrentsByHash[hash];
+                            if (rec) qbScroll.append(qbRow(rec, nameCounts[String(rec.name || '')] > 1));
                         });
                         if (!keys.length) {
                             qbScroll.append($('<div class="torrent-item lth-row"><div class="torrent-item__title">' + (fetchOkOnce ? 'Список пуст' : 'Загрузка…') + '</div></div>'));
@@ -3875,8 +3984,8 @@
                     } else {
                         // Тот же набор — только статусы/прогресс, на месте, фокус не трогаем
                         qbHtml.find('.lth-row').each(function() {
-                            var g = $(this).data('guid');
-                            if (g) renderBadge($(this), torrentMap[g]);
+                            var hash = $(this).data('hash');
+                            if (hash) renderBadge($(this), torrentsByHash[hash]);
                         });
                     }
                 } catch (e) {
