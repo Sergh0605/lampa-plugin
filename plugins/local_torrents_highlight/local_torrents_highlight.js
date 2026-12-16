@@ -7,7 +7,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-15T16-59';
+        var __BUILD__ = '2026-12-16T23-41';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -3482,7 +3482,7 @@
                 var records = Object.keys(torrentsByHash).map(function(hash) {
                     return torrentsByHash[hash];
                 }).filter(function(rec) {
-                    return rec && rec.hash;
+                    return rec && rec.hash && CATS.indexOf(String(rec.category || '')) !== -1;
                 }).sort(function(a, b) {
                     return String(a.name || '').localeCompare(String(b.name || ''))
                         || String(a.hash).localeCompare(String(b.hash));
