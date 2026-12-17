@@ -3,11 +3,10 @@
         window.local_torrents_highlight_ready = true;
 
         var network = new Lampa.Reguest();
-        var apiNet = new Lampa.Reguest();
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-16T23-41';
+        var __BUILD__ = '2026-12-17T10-49';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -26,8 +25,8 @@
         var CATS = ['Фильмы', 'Сериалы'];
 
         // Состояния qBittorrent v5.x (новые stopped* + старые paused* для совместимости).
-        var DL_STATES = ['downloading', 'metadl', 'stalledDL', 'checkingDL', 'allocating',
-            'queuedDL', 'forcedDL', 'checkingResumeData', 'moving'];
+        var DL_STATES = ['downloading', 'metaDL', 'forcedMetaDL', 'metadl', 'stalledDL',
+            'checkingDL', 'allocating', 'queuedDL', 'forcedDL', 'checkingResumeData', 'moving'];
         var UP_STATES = ['uploading', 'stalledUP', 'checkingUP', 'queuedUP', 'forcedUP'];
 
         var KIND = {
@@ -120,6 +119,29 @@
             try { network.clear(); } catch (e) {}
         }
 
+        // Смена только параметров подключения/включённости: полный сброс кэша
+        // и немедленный refetch qBittorrent, с перерисовкой бейджей.
+        function resetConnectionState() {
+            resetCache();
+            torrentMap = {};
+            torrentsByHash = {};
+            ambiguousComments = {};
+            lastStateByHash = {};
+            pendingStamps = [];
+            pinnedKind = {};
+            try { updateVisibleBadges(); } catch (e) {}
+            if (isEnabled() && !isFetching) {
+                isFetching = true;
+                fetchTorrents(function() {
+                    isFetching = false;
+                    try {
+                        processPending();
+                        updateVisibleBadges();
+                    } catch (e) {}
+                });
+            }
+        }
+
         function isDebug() {
             return Lampa.Storage.field('local_torrents_highlight_debug') !== false;
         }
@@ -137,6 +159,12 @@
             return String(s === undefined || s === null ? '' : s)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        }
+
+        // Заголовки пунктов Lampa.Select подставляются в HTML через
+        // String.replace (шаблон selectbox_item): экранируем разметку и $.
+        function escSelectTitle(s) {
+            return esc(s).split('$').join('$$');
         }
 
         function formatSize(b) {
@@ -198,6 +226,9 @@
             if (!logQueue.length) return;
             var batch = logQueue.splice(0, 50);
             try {
+                // Reguest.silent копит записи в внутреннем массиве до clear();
+                // один активный флеш за раз, поэтому чистим перед отправкой.
+                logNet.clear();
                 logNet.silent(
                     collectorUrl(),
                     function() { logFailStreak = 0; if (logQueue.length && !logFlushTimer) { logFlushTimer = setTimeout(function() { logFlushTimer = 0; flushLogs(); }, 2000); } },
@@ -250,6 +281,9 @@
                 return;
             }
 
+            // Один active fetch на экземпляр network; очищаем завершённые
+            // silent-записи Lampa.Reguest, чтобы Ke не рос в длинной сессии.
+            try { network.clear(); } catch (e) {}
             network.silent(
                 buildApiUrl('/torrents/info'),
                 function(data) {
@@ -337,6 +371,7 @@
         var pendingStamps = []; // {guid, hash, ts}
 
         function queueStamp(guid, hash) {
+            if (!guid) return false;
             hash = String(hash || '').toLowerCase();
             if (!/^[0-9a-f]{40}$/.test(hash)) return false;
             pendingStamps.push({ guid: guid, hash: hash, ts: Date.now() });
@@ -378,15 +413,28 @@
         // компактный оверлей поверх существующих деталей.
         function renderBadge(item, rec) {
             try {
+                if (!item || !item.length) return;
+                var kind = rec ? pinnedOr(stateKind(rec.state, rec.progress), rec.hash) : '';
+                var pct = rec ? Math.floor((Number(rec.progress) || 0) * 100) : 0;
+                var sig = rec
+                    ? (String(rec.hash || '') + '|' + kind + '|' + pct + '|'
+                        + String(rec.dlspeed || 0) + '|' + String(rec.upspeed || 0) + '|'
+                        + String(rec.eta || 0) + '|' + String(rec.size || 0) + '|'
+                        + String(rec.state || ''))
+                    : 'none';
+                // Пропускаем пересборку DOM, если статус/цифры не изменились.
+                if (item.data('lth-sig') === sig
+                    && (sig === 'none' || item.find('.torrent-lth-icon').length)) return;
                 item.removeClass('torrent-downloading torrent-seeding torrent-stopped-done torrent-stopped-undone');
                 item.find('.torrent-lth-icon,.torrent-lth-progress,.torrent-lth-stats').remove();
-                if (!rec) return;
-                var kind = pinnedOr(stateKind(rec.state, rec.progress), rec.hash);
+                if (!rec) {
+                    item.data('lth-sig', 'none');
+                    return;
+                }
                 var meta = KIND[kind];
                 item.addClass(meta.cls);
                 var det = item.find('.lth-details');
                 if (det.length) {
-                    var pct = Math.floor((Number(rec.progress) || 0) * 100);
                     var d = '';
                     if (kind === 'dl') d = '<div class="torrent-item__tracker">' + esc(meta.label) + '</div><div class="torrent-item__bitrate">Скорость: <span>' + esc(formatSpeed(rec.dlspeed)) + '</span></div><div class="torrent-item__seeds">Прогресс: <span>' + pct + '%</span></div>';
                     else if (kind === 'up') d = '<div class="torrent-item__tracker">' + esc(meta.label) + '</div><div class="torrent-item__seeds">Отдача: <span>' + esc(formatSpeed(rec.upspeed)) + '</span></div>';
@@ -399,13 +447,13 @@
                 } else {
                     item.append($('<div class="torrent-lth-icon">' + meta.icon + '</div>'));
                     if (kind === 'dl') {
-                        var pct2 = Math.floor((Number(rec.progress) || 0) * 100);
-                        item.append($('<div class="torrent-lth-progress"><i style="width:' + pct2 + '%"></i></div>'));
-                        item.append($('<div class="torrent-lth-stats">' + pct2 + '% · ' + formatSpeed(rec.dlspeed) + ' · осталось ' + formatEta(rec.eta) + '</div>'));
+                        item.append($('<div class="torrent-lth-progress"><i style="width:' + pct + '%"></i></div>'));
+                        item.append($('<div class="torrent-lth-stats">' + pct + '% · ' + formatSpeed(rec.dlspeed) + ' · осталось ' + formatEta(rec.eta) + '</div>'));
                     } else if (kind === 'up') {
                         item.append($('<div class="torrent-lth-stats">⬆ ' + formatSpeed(rec.upspeed) + '</div>'));
                     }
                 }
+                item.data('lth-sig', sig);
             } catch (e) {}
         }
 
@@ -481,7 +529,8 @@
 
         // ---------- ДЕЙСТВИЯ С ТОРРЕНТАМИ ----------
         function apiPost(path, params, actionName, onDone, noToast) {
-            apiNet.silent(
+            var net = new Lampa.Reguest();
+            net.silent(
                 buildApiUrl(path),
                 function(response) {
                     if (path === '/torrents/add' && String(response || '').replace(/^\s+|\s+$/g, '').toLowerCase() === 'fails.') {
@@ -500,7 +549,7 @@
                 },
                 function(jqXHR) {
                     var code = 'unknown';
-                    try { code = apiNet.errorCode(jqXHR); } catch (e) {}
+                    try { code = net.errorCode(jqXHR); } catch (e) {}
                     log('error', actionName, 'fail status=' + code);
                     try { Lampa.Noty.show('Ошибка: ' + actionName + ' (' + code + ')', { style: 'error' }); } catch (e) {}
                     if (onDone) onDone(false);
@@ -905,25 +954,6 @@
             return JSON.stringify(out).slice(0, 300);
         }
 
-        function panelSample(list) {
-            var out = [];
-            try {
-                var n = Math.min(list ? list.length : 0, 2);
-                for (var i = 0; i < n; i++) {
-                    var t = null;
-                    try { t = list[i]; } catch (e) { continue; }
-                    if (!t) continue;
-                    var ex = trackExtra(t);
-                    out.push({
-                        label: safeTrackLabel(t).slice(0, 40),
-                        lang: safeTrackLang(t).slice(0, 12),
-                        extra: ex ? ((ex.fourCC || '?') + '/' + (ex.channels || '?')) : '-'
-                    });
-                }
-            } catch (e) {}
-            return JSON.stringify(out).slice(0, 300);
-        }
-
         // ---------- ИМЕНА СТУДИЙ ИЗ ЗАГОЛОВКА MKV (текстовый Range) ----------
         // Бинарь через Reguest не проходит (jQuery декодирует в текст и портит
         // байты), но UTF-8-строки (CodecID/язык/Name) декодирование переживают.
@@ -931,7 +961,6 @@
         // Привязка строгая: кодек чанка == fourCC слота (+язык, если оба
         // известны), иначе слот пропускаем. Не сошлось — оставляем формат.
         var TRACK_HEAD_BYTES = 3145728;
-        var TRACK_HEAD_NET = null;
         var TRACK_HEAD_TEXT_CACHE = {};
         var KNOWN_AUDIO_CODECS = ['A_AAC', 'A_MPEG/L3', 'A_AC3', 'A_EAC3',
             'A_DTS/EXPRESS', 'A_DTS/LOSSLESS', 'A_DTS', 'A_TRUEHD', 'A_FLAC',
@@ -998,7 +1027,7 @@
                         path = decodeURIComponent(urlPath);
                     } catch (e) {}
                 }
-                if (!path || trackHeadKind(path) !== 'mkv') return null;
+                if (!path) return null;
 
                 // Даже если штатный TorrServer-плеер использует GST/HLS, метаданные
                 // берём из исходного контейнера через обычный /stream Range endpoint.
@@ -1299,8 +1328,8 @@
             try { cached = TRACK_HEAD_TEXT_CACHE[url] || null; } catch (e) {}
             if (cached) { done(cached, 'cache'); return; }
             try {
-                if (!TRACK_HEAD_NET) TRACK_HEAD_NET = new Lampa.Reguest();
-                TRACK_HEAD_NET.silent(url, function(data) { done(String(data || ''), 'net'); },
+                var headNet = new Lampa.Reguest();
+                headNet.silent(url, function(data) { done(String(data || ''), 'net'); },
                     function() { done('', 'net'); },
                     null, { timeout: 15000, dataType: 'text', headers: { Range: 'bytes=0-' + (TRACK_HEAD_BYTES - 1) } });
             } catch (e) { done('', 'exc'); }
@@ -1314,14 +1343,14 @@
                     if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setTracks === 'function') {
                         localTrackSelfPanelCall = true;
                         try { Lampa.PlayerPanel.setTracks(list); } catch (e) {}
-                        localTrackSelfPanelCall = false;
+                        finally { localTrackSelfPanelCall = false; }
                         return true;
                     }
                 } else {
                     if (Lampa.PlayerPanel && typeof Lampa.PlayerPanel.setSubs === 'function') {
                         localTrackSelfPanelCall = true;
                         try { Lampa.PlayerPanel.setSubs(list); } catch (e) {}
-                        localTrackSelfPanelCall = false;
+                        finally { localTrackSelfPanelCall = false; }
                         return true;
                     }
                 }
@@ -1524,10 +1553,6 @@
             } catch (e) {}
         }
 
-        function refreshLocalTrackPanel() {
-            // Подача идёт из enrich (нужен актуальный пейлоад); оставлено для совместимости.
-        }
-
         function scheduleTrackEnrich(reason, delay) {
             try {
                 setTimeout(function() {
@@ -1668,7 +1693,7 @@
 
                 var items = videos.map(function(entry) {
                     return {
-                        title: fileBase(entry.file.name) + ' · ' + formatSize(entry.file.size),
+                        title: escSelectTitle(fileBase(entry.file.name) + ' · ' + formatSize(entry.file.size)),
                         file: entry.file,
                         path: entry.path
                     };
@@ -2470,6 +2495,46 @@
             });
         }
 
+        // Hashless add: тег пришёл в самом /torrents/add, но hash заранее не известен.
+        // Подтверждаем появление НОВОГО (не из снимка до add) torrent с этим тегом;
+        // старую раздачу той же карточки подтверждением не считаем и hash не угадываем.
+        function pollTagAtAdd(context, knownHashes, attempts) {
+            attempts = attempts || 10;
+            var label = 'catalog=' + context.catalog + ' type=' + context.type
+                + ' card-id=' + context.cardId;
+            infoRecords('/torrents/info', function(records) {
+                var foundHash = '';
+                for (var i = 0; i < records.length; i++) {
+                    var rec = records[i] || {};
+                    var h = String(rec.hash || '').toLowerCase();
+                    if (!h || knownHashes[h]) continue;
+                    if (tagList(rec.tags).indexOf(context.tag) !== -1) {
+                        foundHash = h;
+                        break;
+                    }
+                }
+                if (foundHash) {
+                    log('info', 'tag add at request ok', label + ' hash=' + foundHash.slice(0, 12));
+                    showTagBindResult('Загрузка добавлена и привязана к карточке');
+                    refreshData();
+                    return;
+                }
+                if (attempts > 1) {
+                    setTimeout(function() { pollTagAtAdd(context, knownHashes, attempts - 1); }, 2000);
+                } else {
+                    log('error', 'tag add at request missing', label);
+                    showTagBindResult('Загрузка добавлена, но qBittorrent не подтвердил тег', 'error');
+                }
+            }, function(code) {
+                if (attempts > 1) {
+                    setTimeout(function() { pollTagAtAdd(context, knownHashes, attempts - 1); }, 2000);
+                } else {
+                    log('error', 'tag add at request lookup fail', label + ' status=' + code);
+                    showTagBindResult('Загрузка добавлена, но не удалось проверить привязку', 'error');
+                }
+            });
+        }
+
         function addTorrent(magnet, category, name, guid, cardContext, infoHash) {
             var btih = magnetBtih(magnet, infoHash);
             var hash = btih.hash;
@@ -2487,8 +2552,10 @@
                 log('info', 'add start', 'cat=' + category + ' ' + shortGuid(name));
                 var addParams = { urls: magnet, category: category };
                 var tagAtAdd = !!(cardContext && !hash);
+                var knownHashes = {};
                 if (tagAtAdd) {
                     addParams.tags = cardContext.tag;
+                    Object.keys(torrentsByHash).forEach(function(h) { knownHashes[h] = true; });
                     log('info', 'tag add at request start', label);
                 }
                 apiPost('/torrents/add', addParams, 'Добавлено в «' + category + '»', function(ok) {
@@ -2500,24 +2567,8 @@
                         log('info', 'add bind skip', (label ? label + ' ' : '')
                             + 'reason=no_verifiable_btih; automatic_tag=skipped; comment_stamp=skipped');
                     }
-                    refreshData(function() {
-                        if (!tagAtAdd) return;
-                        if (!catalogCacheReady) {
-                            log('error', 'tag add at request verify unavailable', label);
-                            showTagBindResult('Загрузка добавлена, но не удалось проверить привязку', 'error');
-                            return;
-                        }
-                        var tagged = Object.keys(torrentsByHash).some(function(existingHash) {
-                            return tagList(torrentsByHash[existingHash].tags).indexOf(cardContext.tag) !== -1;
-                        });
-                        if (tagged) {
-                            log('info', 'tag add at request ok', label);
-                            showTagBindResult('Загрузка добавлена и привязана к карточке');
-                        } else {
-                            log('error', 'tag add at request missing', label);
-                            showTagBindResult('Загрузка добавлена, но qBittorrent не подтвердил тег', 'error');
-                        }
-                    });
+                    refreshData();
+                    if (tagAtAdd) pollTagAtAdd(cardContext, knownHashes);
                     if (cardContext && hash) pollExactTorrent(hash, cardContext);
                 });
             }
@@ -2616,8 +2667,6 @@
         // resume ведёт само ядро, своих resume-сторов/модалок нет).
         // qBittorrent здесь — только источник magnet'а; прямых файловых URL,
         // nginx-маппингов и sequential-хаков нет.
-        var tsNet = new Lampa.Reguest();
-
         var VIDEO_EXTS = ['asf', 'wmv', 'divx', 'avi', 'mp4', 'm4v', 'mov', '3gp',
             '3g2', 'mkv', 'trp', 'tp', 'mts', 'mpg', 'mpeg', 'dat', 'vob',
             'rm', 'rmvb', 'm2ts', 'ts'];
@@ -2640,6 +2689,10 @@
                 ts = (window.location.protocol === 'https:' ? 'https://' : 'http://') + ts;
             }
             return ts;
+        }
+
+        function redactUrlAuth(url) {
+            try { return String(url || '').replace(/\/\/[^\/@\s]+@/, '//***@'); } catch (e) { return ''; }
         }
 
         function tsRequestError(ts, xhr, statusText) {
@@ -2728,7 +2781,8 @@
                 save_to_db: true,
                 category: tsCategory(title)
             });
-            tsNet.silent(ts + '/torrents', ok, fail, body, { timeout: 15000, dataType: 'json' });
+            var net = new Lampa.Reguest();
+            net.silent(ts + '/torrents', ok, fail, body, { timeout: 15000, dataType: 'json' });
         }
 
         // file_stats[] поллингом: раз в 2с, до ~10 попыток, пока список непуст.
@@ -2739,6 +2793,7 @@
             var tries = 0;
             (function ask() {
                 tries++;
+                try { net.clear(); } catch (e) {}
                 net.silent(ts + '/torrents', function(resp) {
                     var list = resp && resp.file_stats ? resp.file_stats : [];
                     if (list.length) { ok(list); return; }
@@ -2764,9 +2819,10 @@
             log('info', 'play start', 'hash=' + hash.slice(0, 12) + ' index=' + fid + ' file=' + String(title).slice(0, 80));
             armLocalTrackSession(url, 'torrserver', hash, fid);
             try {
-                // id файла передаём штатно: сторонние панели дорожек (если стоят)
-                // резолвят по нему правильный файл раздачи.
-                Lampa.Player.play({ url: url, title: title, torrent_hash: hash, id: fid, timeline: timeline });
+                // id и path передаём штатно: сторонние панели дорожек (если стоят)
+                // и наш probe метаданных резолвят по ним файл раздачи, в том числе
+                // для GST/HLS-маршрута, где URL не содержит имени контейнера.
+                Lampa.Player.play({ url: url, title: title, path: path, torrent_hash: hash, id: fid, timeline: timeline });
             } catch (e) {
                 log('error', 'player fail', String(e && e.message || e).slice(0, 200));
                 try { Lampa.Noty.show('Не удалось запустить плеер', { style: 'error' }); } catch (e2) {}
@@ -2788,7 +2844,7 @@
             }
             videos.sort(function(a, b) { return fileLen(b.f) - fileLen(a.f); });
             var items = videos.map(function(w) {
-                return { title: fileBase(w.f.path || w.f.name || '') + ' · ' + formatSize(fileLen(w.f)), file: w.f, pos: w.i };
+                return { title: escSelectTitle(fileBase(w.f.path || w.f.name || '') + ' · ' + formatSize(fileLen(w.f))), file: w.f, pos: w.i };
             });
             // back уже снят синхронно при Enter (передан из playTorrentRec):
             // в async-колбэке tsFiles enabled-контроллер уже протух.
@@ -2853,7 +2909,7 @@
                 });
             }, function(xhr, statusText) {
                 log('error', 'ts add fail', tsRequestError(ts, xhr, statusText)
-                    + ' ts=' + ts + ' hash=' + hash.slice(0, 12));
+                    + ' ts=' + redactUrlAuth(ts) + ' hash=' + hash.slice(0, 12));
                 try { Lampa.Noty.show('TorrServer недоступен или не добавил торрент', { style: 'error' }); } catch (e) {}
             });
         }
@@ -3167,6 +3223,7 @@
                         + identity.catalogName + ' type=' + identity.type + ' card-id=' + identity.cardIdValue);
                     cardMetadataBusy = false;
                     finishCardMetadata(identity.tag, null);
+                    setTimeout(pumpCardMetadataQueue, 0);
                 }
             }
         }
@@ -3292,7 +3349,7 @@
                     }
                     var items = videos.map(function(file) {
                         return {
-                            title: String(file.name || 'Видео') + ' · ' + formatSize(file.size),
+                            title: escSelectTitle(String(file.name || 'Видео') + ' · ' + formatSize(file.size)),
                             file: file
                         };
                     });
@@ -3311,8 +3368,8 @@
             }
             var items = releases.map(function(rec) {
                 return {
-                    title: String(rec.name || 'Торрент').slice(0, 100) + ' · ' + formatSize(rec.size)
-                        + ' · ' + statusLine(rec),
+                    title: escSelectTitle(String(rec.name || 'Торрент').slice(0, 100) + ' · ' + formatSize(rec.size)
+                        + ' · ' + statusLine(rec)),
                     rec: rec
                 };
             });
@@ -3494,12 +3551,12 @@
                 var items = records.map(function(rec) {
                     var pct = Math.floor((Number(rec.progress) || 0) * 100);
                     return {
-                        title: String(rec.name || rec.hash).slice(0, 100)
+                        title: escSelectTitle(String(rec.name || rec.hash).slice(0, 100)
                             + ' · ' + (rec.category || 'без категории')
                             + ' · ' + formatSize(rec.size)
                             + ' · ' + statusLine(rec)
                             + ' · ' + pct + '%'
-                            + ' · ' + String(rec.hash).slice(-8),
+                            + ' · ' + String(rec.hash).slice(-8)),
                         hash: rec.hash
                     };
                 });
@@ -3650,62 +3707,61 @@
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_enabled', type: 'trigger', default: true },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_enabled') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_enabled') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_host', type: 'input', values: '', placeholder: '192.168.1.1', default: '192.168.1.1' },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_host') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_host') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_port', type: 'input', values: '', placeholder: '8192', default: '8192' },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_port') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_port') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_username', type: 'input', values: '', placeholder: 'admin', default: 'admin' },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_username') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_username') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_password', type: 'input', values: '', placeholder: '7P3frRpJe5D@JUk', default: '7P3frRpJe5D@JUk' },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_password') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_password') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_debug', type: 'trigger', default: true },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_debug') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_debug') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_collector', type: 'input', values: '', placeholder: 'http://192.168.1.1:9101/log', default: 'http://192.168.1.1:9101/log' },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_collector') },
-                onChange: function() { resetCache(); }
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_collector') }
             });
 
             Lampa.SettingsApi.addParam({
                 component: 'local_torrents_highlight',
                 param: { name: 'local_torrents_highlight_tracknames', type: 'trigger', default: true },
-                field: { name: Lampa.Lang.translate('local_torrents_highlight_tracknames') },
-                onChange: function() {}
+                field: { name: Lampa.Lang.translate('local_torrents_highlight_tracknames') }
             });
 
             try {
                 Lampa.Storage.listener.follow('change', function(e) {
-                    if (e && e.name && e.name.indexOf('local_torrents_highlight_') === 0) resetCache();
+                    if (!e || !e.name) return;
+                    if (e.name === 'local_torrents_highlight_enabled'
+                        || e.name === 'local_torrents_highlight_host'
+                        || e.name === 'local_torrents_highlight_port'
+                        || e.name === 'local_torrents_highlight_username'
+                        || e.name === 'local_torrents_highlight_password') {
+                        resetConnectionState();
+                    }
                 });
             } catch (e) {}
 
@@ -3724,24 +3780,39 @@
                 qbScroll = scroll;
                 qbHtml = html;
                 var _this = this;
+                var stageTimer = 0;
+                function isCurrentScreen() { return qbHtml === html; }
+                function clearStageTimer() {
+                    if (stageTimer) {
+                        clearInterval(stageTimer);
+                        stageTimer = 0;
+                    }
+                }
 
                 this.create = function() { return this.render(); };
                 this.render = function() { return html; };
                 this.back = function() { Lampa.Activity.backward(); };
                 this.pause = function() {};
                     this.stop = function() {
+                        if (!isCurrentScreen()) return;
                         qbActive = false;
+                        clearStageTimer();
                         // Возвращаем чужую дефиницию 'content', затёртую в start():
                         // иначе toggle('content') после ухода с экрана попадает в наш
                         // гард и глохнет (мёртвый Back в списке торрентов фильма).
                         try { if (lastForeignContentDef) Lampa.Controller.add('content', lastForeignContentDef); } catch (e) {}
                     };
                     this.destroy = function() {
-                        qbActive = false;
-                        try { if (lastForeignContentDef) Lampa.Controller.add('content', lastForeignContentDef); } catch (e) {}
-                        qbScroll = null;
-                        qbHtml = null;
-                        qbStruct = null;
+                        clearStageTimer();
+                        // Старый destroy (Activity.backward откладывает его на 200мс)
+                        // не должен затереть состояние уже открытого нового экрана.
+                        if (isCurrentScreen()) {
+                            qbActive = false;
+                            try { if (lastForeignContentDef) Lampa.Controller.add('content', lastForeignContentDef); } catch (e) {}
+                            qbScroll = null;
+                            qbHtml = null;
+                            qbStruct = null;
+                        }
                         try { scroll.destroy(); } catch (e) {}
                         html.remove();
                     };
@@ -3835,13 +3906,14 @@
                     qbRefresh(true);
                     // Страховка: если fetch уже идёт или колбэк потерялся — дотянуть
                     // перестройку через пару секунд, пока экран открыт
+                    clearStageTimer();
                     (function() {
                         var n = 0;
-                        var wt = setInterval(function() {
+                        stageTimer = setInterval(function() {
                             n++;
-                            if (!qbActive || n > 3) { clearInterval(wt); return; }
+                            if (!qbActive || n > 3) { clearStageTimer(); return; }
                             try { qbRefresh(false); } catch (e) {}
-                            if (Object.keys(torrentsByHash).length) clearInterval(wt);
+                            if (Object.keys(torrentsByHash).length) clearStageTimer();
                         }, 1500);
                     })();
                 };
@@ -3886,8 +3958,6 @@
                 return row;
             }
 
-            // Высота скролл-бокса: ограничиваем вьюпортом по факту (замер, не CSS-гадание).
-            // Без этого бокс растёт вместе с контентом и update() превращается в no-op.
             // Высота скролл-бокса: ограничиваем вьюпортом по факту (замер, не CSS-гадание).
             // Без этого бокс растёт вместе с контентом и update() превращается в no-op.
             function qbFitScroll() {
@@ -3983,6 +4053,10 @@
                         }
                     } else {
                         // Тот же набор — только статусы/прогресс, на месте, фокус не трогаем
+                        if (!keys.length) {
+                            var emptyTitle = qbHtml.find('.lth-row .torrent-item__title').first();
+                            if (emptyTitle.length) emptyTitle.text(fetchOkOnce ? 'Список пуст' : 'Загрузка…');
+                        }
                         qbHtml.find('.lth-row').each(function() {
                             var hash = $(this).data('hash');
                             if (hash) renderBadge($(this), torrentsByHash[hash]);
@@ -4041,15 +4115,22 @@
             if (!qbMenuAdded) {
                 qbMenuAdded = true;
                 try {
-                    var qbMenuItem = $('<li class="menu__item selector" data-action="lth_qbittorrent">'
-                        + '<div class="menu__ico"><svg width="34" height="34" viewBox="0 0 44 44" fill="none">'
+                    var qbMenuIcon = '<svg width="34" height="34" viewBox="0 0 44 44" fill="none">'
                         + '<rect x="6" y="10" width="32" height="24" rx="4" stroke="currentColor" stroke-width="2"/>'
-                        + '<path d="M15 19h14M15 25h14M15 31h9" stroke="currentColor" stroke-width="2"/></svg></div>'
-                        + '<div class="menu__text">qBittorrent</div></li>');
-                    qbMenuItem.on('hover:enter', function() {
+                        + '<path d="M15 19h14M15 25h14M15 31h9" stroke="currentColor" stroke-width="2"/></svg>';
+                    var qbMenuHandler = function() {
                         Lampa.Activity.push({ url: '', title: 'qBittorrent', component: 'lth_qbittorrent', page: 1 });
-                    });
-                    $('.menu .menu__list').eq(0).append(qbMenuItem);
+                    };
+                    // Штатный API меню (не читаем .menu__list); fallback для старых сборок.
+                    if (Lampa.Menu && typeof Lampa.Menu.addButton === 'function') {
+                        Lampa.Menu.addButton(qbMenuIcon, 'qBittorrent', qbMenuHandler);
+                    } else {
+                        var qbMenuItem = $('<li class="menu__item selector" data-action="lth_qbittorrent">'
+                            + '<div class="menu__ico">' + qbMenuIcon + '</div>'
+                            + '<div class="menu__text">qBittorrent</div></li>');
+                        qbMenuItem.on('hover:enter', qbMenuHandler);
+                        $('.menu .menu__list').eq(0).append(qbMenuItem);
+                    }
                     log('info', 'menu added', 'qBittorrent');
                 } catch (e) {
                     log('error', 'menu add fail', String(e && e.message || e).slice(0, 200));
