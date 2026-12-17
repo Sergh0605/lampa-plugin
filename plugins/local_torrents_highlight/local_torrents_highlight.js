@@ -6,7 +6,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-17T10-49';
+        var __BUILD__ = '2026-12-17T11-29';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -2274,7 +2274,9 @@
             // Существующий торрент
             var kind = stateKind(rec.state, rec.progress);
             var toggleTitle = (kind === 'dl' || kind === 'up') ? '⏸ Остановить' : '▶ Продолжить';
-            var menu = [];
+            var menu = [
+                { title: '▶ Смотреть через TorrServer', act: 'play_torrent' }
+            ];
             if (canPlayViaNginx(rec)) {
                 menu.push({ title: '▶ Смотреть напрямую (Nginx)', act: 'play_nginx' });
             }
@@ -2333,6 +2335,9 @@
                             refreshData();
                             try { Lampa.Noty.show('Статус обновлён'); } catch (e) {}
                             logSelDone();
+                        } else if (sel.act === 'play_torrent') {
+                            logSelDone();
+                            playTorrentRec(torrentsByHash[rec.hash] || rec, item);
                         } else if (sel.act === 'play_nginx') {
                             logSelDone();
                             playNginxRec(torrentsByHash[rec.hash] || rec, item, back);
@@ -3893,7 +3898,7 @@
                     Lampa.Controller.add('content', contentDef);
                     Lampa.Controller.toggle('content');
                     qbActive = true;
-                    log('info', 'screen open', 'count=' + Object.keys(torrentsByHash).length + ' loaded=' + urlsLoaded + ' fetching=' + isFetching);
+                    log('info', 'screen open', 'count=' + qbMediaKeys().length + ' loaded=' + urlsLoaded + ' fetching=' + isFetching);
                     if (!isFetching && (!urlsLoaded || !Object.keys(torrentsByHash).length)) {
                         isFetching = true;
                         fetchTorrents(function() {
@@ -3960,6 +3965,15 @@
 
             // Высота скролл-бокса: ограничиваем вьюпортом по факту (замер, не CSS-гадание).
             // Без этого бокс растёт вместе с контентом и update() превращается в no-op.
+            // На экране qBittorrent показываем только медиа-категории (фильмы/сериалы);
+            // софт/игры и прочие категории остаются в клиенте, но не в списке плагина.
+            function qbMediaKeys() {
+                return Object.keys(torrentsByHash).filter(function(hash) {
+                    var rec = torrentsByHash[hash];
+                    return rec && CATS.indexOf(String(rec.category || '')) !== -1;
+                }).sort();
+            }
+
             function qbFitScroll() {
                 try {
                     if (!qbScroll || !qbHtml) return;
@@ -3983,7 +3997,7 @@
                     modalOpen = (Lampa.Select && Lampa.Select.opened && Lampa.Select.opened()) ||
                                 (Lampa.Modal && Lampa.Modal.opened && Lampa.Modal.opened());
                 } catch (e) {}
-                var keys = Object.keys(torrentsByHash).sort();
+                var keys = qbMediaKeys();
                 var struct = keys.join(',');
                 // Пока открыто меню/диалог — только in-place статусы, БЕЗ
                 // remove/append + collectionSet/collectionFocus: ребилд протухает
