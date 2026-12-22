@@ -6,7 +6,7 @@
 
         // Маркер сборки: обновляется каждую итерацию отладки (см. AGENTS.md).
         // По нему агент отличает логи нового прогона от старых.
-        var __BUILD__ = '2026-12-17T11-29';
+        var __BUILD__ = '2026-12-20T01-55';
 
         // Локальная разработка без публикации наружу:
         // креды, секреты и адреса сервисов в коде допустимы.
@@ -2503,8 +2503,14 @@
         // Hashless add: тег пришёл в самом /torrents/add, но hash заранее не известен.
         // Подтверждаем появление НОВОГО (не из снимка до add) torrent с этим тегом;
         // старую раздачу той же карточки подтверждением не считаем и hash не угадываем.
+        // qBittorrent отвечает "Ok." на /torrents/add сразу, а .torrent по URL
+        // (Jackett /dl/) скачивает уже после ответа и сам таймаутит через ~30 с.
+        // Поэтому ждём заметно дольше 30 с, иначе ошибка тега показывается раньше,
+        // чем qB успевает подтвердить или отклонить добавление.
+        var TAG_POLL_ATTEMPTS = 30;
+
         function pollTagAtAdd(context, knownHashes, attempts) {
-            attempts = attempts || 10;
+            attempts = attempts || TAG_POLL_ATTEMPTS;
             var label = 'catalog=' + context.catalog + ' type=' + context.type
                 + ' card-id=' + context.cardId;
             infoRecords('/torrents/info', function(records) {
@@ -2527,8 +2533,8 @@
                 if (attempts > 1) {
                     setTimeout(function() { pollTagAtAdd(context, knownHashes, attempts - 1); }, 2000);
                 } else {
-                    log('error', 'tag add at request missing', label);
-                    showTagBindResult('Загрузка добавлена, но qBittorrent не подтвердил тег', 'error');
+                    log('error', 'tag add at request missing', label + ' waited=' + TAG_POLL_ATTEMPTS * 2 + 's');
+                    showTagBindResult('qBittorrent не добавил загрузку (тег не подтверждён)', 'error');
                 }
             }, function(code) {
                 if (attempts > 1) {
@@ -2562,6 +2568,9 @@
                     addParams.tags = cardContext.tag;
                     Object.keys(torrentsByHash).forEach(function(h) { knownHashes[h] = true; });
                     log('info', 'tag add at request start', label);
+                    // Для link-добавления qB отвечает "Ok." до реальной загрузки
+                    // .torrent, поэтому финальный тост показывает pollTagAtAdd.
+                    showTagBindResult('Добавляю в «' + category + '»…');
                 }
                 apiPost('/torrents/add', addParams, 'Добавлено в «' + category + '»', function(ok) {
                     if (!ok) return;
@@ -2575,7 +2584,7 @@
                     refreshData();
                     if (tagAtAdd) pollTagAtAdd(cardContext, knownHashes);
                     if (cardContext && hash) pollExactTorrent(hash, cardContext);
-                });
+                }, tagAtAdd);
             }
 
             if (cardContext && hash) {
